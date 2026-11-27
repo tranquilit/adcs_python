@@ -55,18 +55,30 @@ TPMA_OBJECT_RESTRICTED = 0x00010000
 TPMA_OBJECT_DECRYPT = 0x00020000
 TPMA_OBJECT_SIGN = 0x00040000
 TPM2_ALG_RSA = 0x0001
+TPM2_ALG_TDES = 0x0003
+TPM2_ALG_AES = 0x0006
+TPM2_ALG_MGF1 = 0x0007
 TPM2_ALG_ECC = 0x0023
 TPM2_ALG_SHA1 = 0x0004
 TPM2_ALG_SHA256 = 0x000B
 TPM2_ALG_SHA384 = 0x000C
 TPM2_ALG_SHA512 = 0x000D
 TPM2_ALG_NULL = 0x0010
+TPM2_ALG_SM4 = 0x0013
 TPM2_ALG_RSASSA = 0x0014
+TPM2_ALG_RSAES = 0x0015
 TPM2_ALG_RSAPSS = 0x0016
+TPM2_ALG_OAEP = 0x0017
 TPM2_ALG_ECDSA = 0x0018
+TPM2_ALG_ECDH = 0x0019
 TPM2_ALG_ECDAA = 0x001A
 TPM2_ALG_SM2 = 0x001B
 TPM2_ALG_ECSCHNORR = 0x001C
+TPM2_ALG_ECMQV = 0x001D
+TPM2_ALG_KDF1_SP800_56A = 0x0020
+TPM2_ALG_KDF2 = 0x0021
+TPM2_ALG_KDF1_SP800_108 = 0x0022
+TPM2_ALG_CAMELLIA = 0x0026
 TPM2_ECC_NIST_P256 = 0x0003
 TPM2_ECC_NIST_P384 = 0x0004
 TPM2_GENERATED_VALUE = 0xFF544347
@@ -218,6 +230,11 @@ class TPMPublicKey:
     ecc_x: bytes = b""
     ecc_y: bytes = b""
     _raw_bytes: Optional[bytes] = None
+    # TPM union selectors followed by their uint16 parameters, in wire order.
+    # Appended fields preserve the existing constructor's positional arguments.
+    symmetric_parameters: tuple[int, ...] = (TPM2_ALG_NULL,)
+    scheme_parameters: tuple[int, ...] = (TPM2_ALG_NULL,)
+    kdf_parameters: tuple[int, ...] = (TPM2_ALG_NULL,)
 
     def to_cryptography_public_key(self):
         if self.alg_type == TPM2_ALG_RSA:
@@ -246,13 +263,18 @@ class TPMPublicKey:
     def _marshal(self) -> bytes:
         out = struct.pack(">HHI", self.alg_type, self.name_alg, self.object_attr)
         out += _tpm2b(self.auth_policy)
+        parameters = self.symmetric_parameters + self.scheme_parameters
+        out += struct.pack(f">{len(parameters)}H", *parameters)
         if self.alg_type == TPM2_ALG_RSA:
-            out += struct.pack(">HHHhI", TPM2_ALG_NULL, TPM2_ALG_NULL, self.rsa_key_bits, TPM2_ALG_NULL, self.rsa_exponent)
+            out += struct.pack(">HI", self.rsa_key_bits, self.rsa_exponent)
             out += _tpm2b(self.rsa_modulus)
         elif self.alg_type == TPM2_ALG_ECC:
-            out += struct.pack(">HHHH", TPM2_ALG_NULL, TPM2_ALG_NULL, self.ecc_curve, TPM2_ALG_NULL)
+            out += struct.pack(">H", self.ecc_curve)
+            out += struct.pack(f">{len(self.kdf_parameters)}H", *self.kdf_parameters)
             out += _tpm2b(self.ecc_x)
             out += _tpm2b(self.ecc_y)
+        else:
+            raise TPMAttestationError(f"Unsupported TPM key algorithm: {self.alg_type:#06x}")
         return out
 
 
@@ -296,32 +318,64 @@ def parse_tpms_attest(raw: bytes, *, reject_trailing: bool = True) -> Attestatio
     return attest
 
 
+def _read_sym_def_object(r: _Reader) -> tuple[int, ...]:
+    # TCG TPM 2.0 Part 2: TPMT_SYM_DEF_OBJECT selects a block cipher or NULL.
+    algorithm = r.u16()
+    if algorithm == TPM2_ALG_NULL:
+        return (algorithm,)
+    if algorithm in (TPM2_ALG_TDES, TPM2_ALG_AES, TPM2_ALG_SM4, TPM2_ALG_CAMELLIA):
+        return algorithm, r.u16(), r.u16()  # keyBits, mode
+    raise TPMAttestationError(f"Unsupported TPM symmetric object algorithm: {algorithm:#06x}")
+
+
+def _read_public_scheme(r: _Reader, alg_type: int) -> tuple[int, ...]:
+    scheme = r.u16()
+    if scheme == TPM2_ALG_NULL:
+        return (scheme,)
+    if alg_type == TPM2_ALG_RSA:
+        if scheme == TPM2_ALG_RSAES:
+            return (scheme,)
+        if scheme in (TPM2_ALG_RSASSA, TPM2_ALG_RSAPSS, TPM2_ALG_OAEP):
+            return scheme, r.u16()  # hashAlg
+    elif alg_type == TPM2_ALG_ECC:
+        if scheme == TPM2_ALG_ECDAA:
+            return scheme, r.u16(), r.u16()  # hashAlg, count
+        if scheme in (TPM2_ALG_ECDSA, TPM2_ALG_ECDH, TPM2_ALG_SM2,
+                      TPM2_ALG_ECSCHNORR, TPM2_ALG_ECMQV):
+            return scheme, r.u16()  # hashAlg
+    raise TPMAttestationError(f"Unsupported TPM public key scheme: {scheme:#06x}")
+
+
+def _read_kdf_scheme(r: _Reader) -> tuple[int, ...]:
+    scheme = r.u16()
+    if scheme == TPM2_ALG_NULL:
+        return (scheme,)
+    if scheme in (TPM2_ALG_MGF1, TPM2_ALG_KDF1_SP800_56A,
+                  TPM2_ALG_KDF2, TPM2_ALG_KDF1_SP800_108):
+        return scheme, r.u16()  # hashAlg
+    raise TPMAttestationError(f"Unsupported TPM KDF scheme: {scheme:#06x}")
+
+
 def parse_tpmt_public(raw: bytes, *, reject_trailing: bool = True) -> TPMPublicKey:
     r = _Reader(raw)
     alg_type = r.u16()
     name_alg = r.u16()
     object_attr = r.u32()
     auth_policy = r.tpm2b()
+    if alg_type not in (TPM2_ALG_RSA, TPM2_ALG_ECC):
+        raise TPMAttestationError(f"Unsupported TPMT_PUBLIC algorithm: {alg_type:#06x}")
     out = TPMPublicKey(alg_type=alg_type, name_alg=name_alg, object_attr=object_attr, auth_policy=auth_policy)
+    out.symmetric_parameters = _read_sym_def_object(r)
+    out.scheme_parameters = _read_public_scheme(r, alg_type)
     if alg_type == TPM2_ALG_RSA:
-        r.u16()  # symmetric
-        scheme = r.u16()
-        if scheme in (TPM2_ALG_RSASSA, TPM2_ALG_RSAPSS):
-            r.u16()
         out.rsa_key_bits = r.u16()
         out.rsa_exponent = r.u32()
         out.rsa_modulus = r.tpm2b()
-    elif alg_type == TPM2_ALG_ECC:
-        r.u16()  # symmetric
-        scheme = r.u16()
-        if scheme in (TPM2_ALG_ECDSA, TPM2_ALG_ECDAA, TPM2_ALG_SM2, TPM2_ALG_ECSCHNORR):
-            r.u16()
+    else:
         out.ecc_curve = r.u16()
-        r.u16()  # kdf
+        out.kdf_parameters = _read_kdf_scheme(r)
         out.ecc_x = r.tpm2b()
         out.ecc_y = r.tpm2b()
-    else:
-        raise TPMAttestationError(f"Unsupported TPMT_PUBLIC algorithm: {alg_type:#06x}")
     parsed_end = r.tell()
     if reject_trailing:
         r.ensure_eof("TPMT_PUBLIC")
@@ -1383,31 +1437,70 @@ def _parse_microsoft_key_attestation(key_attestation: bytes) -> dict:
     }
 
 
-def _iter_tpmt_public_candidates(blob: bytes):
-    """Yield TPMT_PUBLIC candidates found in an opaque Microsoft keyBlob.
+def _parse_pcp20_public(blob: bytes) -> TPMPublicKey:
+    """Extract TPM2B_PUBLIC from a Microsoft TPM 2.0 PCP key blob.
 
-    Windows documents keyBlob as CSP/KSP-specific opaque data, so this scans for
-    an embedded TPMT_PUBLIC both raw and as TPM2B_PUBLIC. A candidate is accepted
-    later only if its SPKI exactly matches the CSR public key and its TPM name
-    exactly matches the certified name in keyAttest.
+    See Microsoft TSS.MSR, PCPTool.v11/inc/TpmAtt.h, PCP_KEY_BLOB_WIN8
+    and PCP_20_KEY_BLOB. Both share the first 52 bytes; cbHeader locates
+    the payload regardless of the PCR algorithm field and alignment padding.
+    The remaining sections are opaque and are not used as trust evidence.
     """
+    if len(blob) < 52 or blob[:4] != b"PCPM":
+        raise TPMAttestationError("Invalid PCP key blob header")
+    header_size, pcp_type = struct.unpack_from("<II", blob, 4)
+    if pcp_type != 2:
+        raise TPMAttestationError(f"Unsupported PCP key blob type: {pcp_type}")
+    if header_size < 52 or header_size == 53 or header_size > len(blob):
+        raise TPMAttestationError("Invalid PCP key blob header size")
+    lengths = struct.unpack_from("<9I", blob, 16)
+    if sum(lengths) > len(blob) - header_size or lengths[0] < 2:
+        raise TPMAttestationError("Truncated PCP key blob payload")
+    public = _Reader(blob[header_size:header_size + lengths[0]])
+    pub = parse_tpmt_public(public.tpm2b())
+    public.ensure_eof("PCP TPM2B_PUBLIC")
+    return pub
+
+
+def _iter_tpmt_public_candidates(blob: bytes):
+    """Extract the public area, retaining legacy support for opaque KSP blobs.
+
+    Prefer the declared public area for recognized PCP blobs. If structured
+    decoding fails, retain compatibility with opaque or non-standard KSP
+    blobs. In all cases the caller must still check the CSR SPKI, certified
+    TPM Name and key policy. Do not fall back after a successful PCP decode.
+    """
+    if blob.startswith(b"PCPM"):
+        try:
+            pub = _parse_pcp20_public(blob)
+            pub.compute_name()  # fail early on unsupported name algorithms
+        except TPMAttestationError:
+            pass  # Non-standard PCP layout: try the legacy candidate scan.
+        else:
+            yield pub
+            return
+
+    # Opaque or non-standard CSP/KSP format: retain legacy compatibility.
+    # Limit each candidate to a TPM2B-sized public area and avoid parsing
+    # offsets that cannot start an RSA/ECC public area.
     seen = set()
     for pos in range(len(blob)):
-        for raw in (blob[pos:], None):
-            if raw is None:
-                if pos + 2 > len(blob):
+        for wrapped in (False, True):
+            start = pos + 2 if wrapped else pos
+            if not (blob.startswith(b"\x00\x01", start) or blob.startswith(b"\x00\x23", start)):
+                continue
+            if wrapped:
+                length = struct.unpack_from(">H", blob, pos)[0]
+                if length > len(blob) - start:
                     continue
-                length = struct.unpack(">H", blob[pos:pos + 2])[0]
-                if length <= 0 or length > len(blob) - pos - 2:
-                    continue
-                raw = blob[pos + 2:pos + 2 + length]
-            if len(raw) < 16:
+            else:
+                length = min(0xFFFF, len(blob) - start)
+            if length < 16:
                 continue
             try:
-                pub = parse_tpmt_public(raw, reject_trailing=False)
-            except Exception:
+                pub = parse_tpmt_public(blob[start:start + length], reject_trailing=wrapped)
+                key = (start, pub.compute_name())
+            except TPMAttestationError:
                 continue
-            key = (pos, pub.compute_name())
             if key in seen:
                 continue
             seen.add(key)
