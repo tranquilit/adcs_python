@@ -220,12 +220,6 @@ Configure Nginx
 cp -f /opt/adcs_python/nginx-conf.conf.template /etc/nginx/sites-available/default
 ```
 
-- Generate Diffie-Hellman parameters:
-
-```
-openssl dhparam -out /etc/ssl/certs/dhparam.pem 4096
-```
-
 Restart Nginx: 
 
 ```
