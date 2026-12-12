@@ -28,24 +28,6 @@ import json
 import textwrap
 
 
-
-def _guid_to_ad_bytes_le(val) -> bytes:
-    if val is None:
-        raise ValueError("objectGUID manquant")
-
-    if isinstance(val, (list, tuple)) and val:
-        val = val[0]
-
-    if isinstance(val, (bytes, bytearray)):
-        b = bytes(val)
-        if len(b) != 16:
-            raise ValueError("objectGUID bytes doit faire 16 octets")
-        return b
-
-    s = str(val).strip().strip("{}")
-    return uuid.UUID(s).bytes_le
-
-
 # ============================================================
 # Template definition for CEP (DC)
 # ============================================================
@@ -278,7 +260,6 @@ def emit_certificate(
     raw_sam = sam_name.lower()
     realm = username.split('$@')[1].lower()
     dc_fqdn = raw_sam.replace('$','') + '.' + realm
-    dc_guid_ad_bytes_le = _guid_to_ad_bytes_le(objectGUID)
 
     validity_seconds = (template or {}).get("validity", {}).get("validity_seconds") or 31536000
 
@@ -350,13 +331,6 @@ def emit_certificate(
     kk = _k(dns_gn)
     if kk not in seen:
         san_items.append(dns_gn)
-        seen.add(kk)
-
-    msadguid_der = a_core.OctetString(dc_guid_ad_bytes_le).dump()
-    on = cx509.OtherName(CObjectIdentifier("1.3.6.1.4.1.311.25.1"), msadguid_der)
-    kk = _k(on)
-    if kk not in seen:
-        san_items.append(on)
         seen.add(kk)
 
     builder = builder.add_extension(cx509.SubjectAlternativeName(san_items), critical=False)
