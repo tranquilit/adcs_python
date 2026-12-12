@@ -1,4 +1,4 @@
-from utils import ldap_text, ldap_raw
+from utils import ldap_text
 import sys
 import argparse
 from datetime import datetime, timedelta
@@ -21,7 +21,7 @@ from cryptography.x509.oid import (
 )
 
 from flask import g
-from utils import search_user_ldap3, get_default_realm
+from utils import search_user_ldap3
 from utils import _apply_static_extensions, validate_csr
 import base64
 import json
@@ -52,7 +52,7 @@ def define_template(*, app_conf, username=None, request=None, params=None, auth_
     if not username:
         return
 
-    pac = g.get("pac_info", {})
+    pac = g.get("pac_info") or {}
     flags = pac.get("account_flags")
     # Samba ACB_SVRTRUST (0x0100): domain controller account.
     if flags is not None:
@@ -102,10 +102,10 @@ def define_template(*, app_conf, username=None, request=None, params=None, auth_
                 "enrollee_supplies_subject": False,
                 "enrollee_supplies_san": False,
                 "old_cert_supplies_subject_and_alt_name": False,
-                "add_domain_dns_to_san": False,
+                "add_domain_dns_to_san": True,
                 "add_spn_to_san": False,
 
-                "add_directory_guid_to_san": True,
+                "add_directory_guid_to_san": False,
 
                 "add_upn_to_san": False,
                 "add_email_to_san": False,
@@ -233,33 +233,43 @@ def emit_certificate(
         }
 
 
-        username = XSslClientDn.split('=', 1)[1]
+    if not username:
+        return {"status": "denied", "status_text": "denied"}
 
-    # Reject a known non-DC account without querying LDAP.
-    flags = g.get("pac_info", {}).get("account_flags")
-    if flags is not None and not flags & 0x100:
+    pac = g.get("pac_info") or {}
+    flags = pac.get("account_flags")
+    sam_name = pac.get("sam_name")
+    realm = pac.get("dns_domain")
+
+    # Never fall back to LDAP for a known non-DC account.
+    if flags is not None and not (flags & 0x100):
         return {"status": "denied", "status_text": "denied"}
 
     csr = cx509.load_der_x509_csr(csr_der)
     validate_csr(csr)
 
-    r = search_user_ldap3(userauth=username, ldap_filter="(userAccountControl:1.2.840.113556.1.4.803:=8192)")
-    if not r:
-        return {
-            "status": "denied",
-            "status_text": "denied",
-        }
-    sam_name = ldap_text(r, "sAMAccountName")
-    objectGUID = ldap_raw(r, "objectGUID")
-    if not sam_name or not objectGUID:
+    # Query LDAP only if required PAC information is missing.
+    if flags is None or not sam_name or not realm:
+        r = search_user_ldap3(
+            userauth=username,
+            ldap_filter="(userAccountControl:1.2.840.113556.1.4.803:=8192)",
+        )
+        if not r:
+            return {"status": "denied", "status_text": "denied"}
+        sam_name = sam_name or ldap_text(r, "sAMAccountName")
+        if not realm:
+            principal, sep, principal_realm = username.rpartition("@")
+            if sep and principal.endswith("$"):
+                realm = principal_realm
+
+    if not sam_name or not sam_name.endswith("$") or not realm:
         return {"status": "denied", "status_text": "denied"}
+
+    realm = realm.lower()
+    dc_fqdn = sam_name.removesuffix("$").lower() + "." + realm
 
     ca_cert = cx509.load_der_x509_certificate(ca["__certificate_der"])
     now = datetime.utcnow() - timedelta(minutes=5)
-
-    raw_sam = sam_name.lower()
-    realm = username.split('$@')[1].lower()
-    dc_fqdn = raw_sam.replace('$','') + '.' + realm
 
     validity_seconds = (template or {}).get("validity", {}).get("validity_seconds") or 31536000
 
@@ -345,4 +355,3 @@ def emit_certificate(
         "status": "issued",
         "cert": cert,
     }
-
