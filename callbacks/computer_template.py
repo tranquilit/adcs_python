@@ -463,7 +463,7 @@ def emit_certificate(
 
     # (2) sign according to CA key type
     priv = ca["__key_obj"]
-    if isinstance(priv, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey, dsa.DSAPrivateKey)):
+    if isinstance(priv, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey)):
         cert = builder.sign(private_key=priv, algorithm=hashes.SHA256())
     else:
         cert = builder.sign(private_key=priv, algorithm=None)
