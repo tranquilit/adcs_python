@@ -292,28 +292,38 @@ def emit_certificate(
         aki = cx509.AuthorityKeyIdentifier.from_issuer_public_key(ca_cert.public_key())
     builder = builder.add_extension(aki, critical=False)
 
-    if ca.get("urls", {}).get("ca_issuers_http"):
-        aia = cx509.AuthorityInformationAccess([
-            cx509.AccessDescription(
-                AuthorityInformationAccessOID.CA_ISSUERS,
-                cx509.UniformResourceIdentifier(ca["urls"]["ca_issuers_http"]),
-            )
-        ])
-        builder = builder.add_extension(aia, critical=False)
+    urls = ca.get("urls", {}) or {}
+    aia = []
 
-    crl_url = (
-        ca.get("urls", {}).get("crl_http")
-    )
+    if urls.get("ca_issuers_http"):
+        aia.append(cx509.AccessDescription(
+            AuthorityInformationAccessOID.CA_ISSUERS,
+            cx509.UniformResourceIdentifier(urls["ca_issuers_http"])
+        ))
 
-    builder = builder.add_extension(
-        cx509.CRLDistributionPoints([
-            cx509.DistributionPoint(
-                full_name=[cx509.UniformResourceIdentifier(crl_url)],
-                relative_name=None, reasons=None, crl_issuer=None,
-            )
-        ]),
-        critical=False,
-    )
+    if urls.get("ocsp_http"):
+        aia.append(cx509.AccessDescription(
+            AuthorityInformationAccessOID.OCSP,
+            cx509.UniformResourceIdentifier(urls["ocsp_http"])
+        ))
+
+    if aia:
+        builder = builder.add_extension(
+            cx509.AuthorityInformationAccess(aia),
+            critical=False
+        )
+
+    crl_url = urls.get("crl_http")
+    if crl_url:
+        builder = builder.add_extension(
+            cx509.CRLDistributionPoints([
+                cx509.DistributionPoint(
+                    full_name=[cx509.UniformResourceIdentifier(crl_url)],
+                    relative_name=None, reasons=None, crl_issuer=None,
+                )
+            ]),
+            critical=False,
+        )
 
     # basicConstraints=CA:FALSE (comme usr_cert_mskdc)
     builder = builder.add_extension(cx509.BasicConstraints(ca=False, path_length=None), critical=False)

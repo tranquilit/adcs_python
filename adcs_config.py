@@ -502,7 +502,7 @@ def load_yaml_conf(path="adcs.yaml", bypass_read_only=False):
                 raise
             ca["__key_obj"] = None
 
-        ces_path = ca.get("urls", {}).get("ces_path")
+        ces_path = (ca.get("urls") or {}).get("ces_path")
         if not ces_path:
             ca["__ces_path"] = f"/CES/{ca['id']}"
         else:

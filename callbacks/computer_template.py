@@ -405,18 +405,30 @@ def emit_certificate(
     builder = builder.add_extension(aki, critical=False)
 
     # AIA/CDP from CA
-    if ca.get("urls", {}).get("ca_issuers_http"):
-        aia = cx509.AuthorityInformationAccess([
-            cx509.AccessDescription(
-                AuthorityInformationAccessOID.CA_ISSUERS,
-                cx509.UniformResourceIdentifier(ca["urls"]["ca_issuers_http"])
-            )
-        ])
-        builder = builder.add_extension(aia, critical=False)
-    if ca.get("urls", {}).get("crl_http"):
+    urls = ca.get("urls", {}) or {}
+    aia = []
+
+    if urls.get("ca_issuers_http"):
+        aia.append(cx509.AccessDescription(
+            AuthorityInformationAccessOID.CA_ISSUERS,
+            cx509.UniformResourceIdentifier(urls["ca_issuers_http"])
+        ))
+
+    if urls.get("ocsp_http"):
+        aia.append(cx509.AccessDescription(
+            AuthorityInformationAccessOID.OCSP,
+            cx509.UniformResourceIdentifier(urls["ocsp_http"])
+        ))
+
+    if aia:
+        builder = builder.add_extension(
+            cx509.AuthorityInformationAccess(aia),
+            critical=False
+        )
+    if urls.get("crl_http"):
         cdp = cx509.CRLDistributionPoints([
             cx509.DistributionPoint(
-                full_name=[cx509.UniformResourceIdentifier(ca["urls"]["crl_http"])],
+                full_name=[cx509.UniformResourceIdentifier(urls["crl_http"])],
                 relative_name=None, reasons=None, crl_issuer=None
             )
         ])

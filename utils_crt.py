@@ -416,15 +416,24 @@ def issue_cert_with_new_key(
         pass
 
     urls = ca.get("urls", {}) or {}
+    aia = []
+
     if urls.get("ca_issuers_http"):
+        aia.append(cx509.AccessDescription(
+            cx509.oid.AuthorityInformationAccessOID.CA_ISSUERS,
+            cx509.UniformResourceIdentifier(urls["ca_issuers_http"])
+        ))
+
+    if urls.get("ocsp_http"):
+        aia.append(cx509.AccessDescription(
+            cx509.oid.AuthorityInformationAccessOID.OCSP,
+            cx509.UniformResourceIdentifier(urls["ocsp_http"])
+        ))
+
+    if aia:
         builder = builder.add_extension(
-            cx509.AuthorityInformationAccess([
-                cx509.AccessDescription(
-                    cx509.oid.AuthorityInformationAccessOID.CA_ISSUERS,
-                    cx509.UniformResourceIdentifier(urls["ca_issuers_http"]),
-                )
-            ]),
-            critical=False,
+            cx509.AuthorityInformationAccess(aia),
+            critical=False
         )
     if urls.get("crl_http"):
         builder = builder.add_extension(
@@ -1644,7 +1653,6 @@ def create_ca(
             pass
         urls = (parent_ca.get('urls') or {}) if parent_ca else {}
         crl_http = urls.get('crl_http')
-        ca_issuers_http = urls.get('ca_issuers_http')
         if crl_http:
             builder = builder.add_extension(
                 cx509.CRLDistributionPoints([
@@ -1657,15 +1665,24 @@ def create_ca(
                 ]),
                 critical=False,
             )
-        if ca_issuers_http:
+        aia = []
+
+        if urls.get("ca_issuers_http"):
+            aia.append(cx509.AccessDescription(
+                cx509.oid.AuthorityInformationAccessOID.CA_ISSUERS,
+                cx509.UniformResourceIdentifier(str(urls["ca_issuers_http"]))
+            ))
+
+        if urls.get("ocsp_http"):
+            aia.append(cx509.AccessDescription(
+                cx509.oid.AuthorityInformationAccessOID.OCSP,
+                cx509.UniformResourceIdentifier(str(urls["ocsp_http"]))
+            ))
+
+        if aia:
             builder = builder.add_extension(
-                cx509.AuthorityInformationAccess([
-                    cx509.AccessDescription(
-                        cx509.AuthorityInformationAccessOID.CA_ISSUERS,
-                        cx509.UniformResourceIdentifier(str(ca_issuers_http)),
-                    )
-                ]),
-                critical=False,
+                cx509.AuthorityInformationAccess(aia),
+                critical=False
             )
 
     cert = builder.sign(private_key=signer_key, algorithm=_x509_signature_hash_for_key(signer_key))

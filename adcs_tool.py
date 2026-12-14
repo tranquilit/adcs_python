@@ -19,6 +19,7 @@ from datetime import datetime
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from typing import Any, Callable, Dict, Literal, Mapping, TypedDict
+from urllib.parse import urlsplit
 
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedSeq
@@ -228,6 +229,9 @@ def build_parser(parser_class=FriendlyArgumentParser) -> argparse.ArgumentParser
     ):
         service_create = command(f'{kind}-create', description)
         service_create.add_argument('--ca', '--ca-id', required=True, dest='ca')
+        if kind == 'ocsp':
+            service_create.add_argument('--aia-crl-base-url', required=True,
+                                        help='HTTP base URL for the OCSP responder (adds /ocsp).')
         service_create.add_argument('--cn')
         service_create.add_argument('--crt-path')
         service_create.add_argument('--key-path')
@@ -594,18 +598,36 @@ class AdcsTool:
                                          crt_path=crt_path, key_path=key_path,
                                          rsa_bits=rsa_bits, valid_days=valid_days)
 
-    def create_ocsp(self, ca_id: str, *, cn=None, crt_path=None, key_path=None,
-                    rsa_bits=2048, valid_days=30) -> dict[str, Any]:
+    def create_ocsp(self, ca_id: str, *, aia_crl_base_url: str, cn=None,
+                    crt_path=None, key_path=None, rsa_bits=2048,
+                    valid_days=30) -> dict[str, Any]:
+        aia_crl_base_url = aia_crl_base_url.strip().rstrip('/')
+        try:
+            base = urlsplit(aia_crl_base_url)
+            port = base.port  # Validate the optional port.
+            if (base.scheme != 'http' or not base.hostname
+                    or base.username is not None or base.password is not None
+                    or '?' in aia_crl_base_url or '#' in aia_crl_base_url
+                    or any(c.isspace() for c in aia_crl_base_url)
+                    or port == 0):
+                raise ValueError('Invalid HTTP base URL')
+        except ValueError as exc:
+            raise ValueError('--aia-crl-base-url must be a valid http:// base URL without credentials, query or fragment') from exc
         return self._create_service_cert('ocsp', ca_id, cn=cn or f'{ca_id}-OCSP',
                                          crt_path=crt_path, key_path=key_path,
-                                         rsa_bits=rsa_bits, valid_days=valid_days)
+                                         rsa_bits=rsa_bits, valid_days=valid_days,
+                                         ocsp_http=f'{aia_crl_base_url}/ocsp')
 
     def _create_service_cert(self, purpose, ca_id, *, cn, crt_path, key_path,
-                             rsa_bits, valid_days):
+                             rsa_bits, valid_days, ocsp_http=None):
         editor, document, cas = _config_yaml(self.config_path)
         matches = [ca for ca in cas if ca_id in (ca.get('id'), ca.get('display_name'))]
         if len(matches) != 1:
             raise ValueError(f"CA '{ca_id}' not found or ambiguous in adcs.yaml")
+        if ocsp_http is not None:
+            urls = matches[0].get('urls')
+            if urls is not None and not isinstance(urls, dict):
+                raise ValueError(f"CA '{ca_id}' urls must be a mapping")
         paths = _cmd_create_service_cert(
             purpose=purpose, ca_id=ca_id, common_name=cn,
             conf=self._conf(), crt_path=os.fspath(crt_path) if crt_path is not None else None,
@@ -616,6 +638,10 @@ class AdcsTool:
                 or not all(isinstance(v, str) and v for v in paths.values())):
             raise ValueError(f'Unexpected {purpose.upper()} configuration output')
         matches[0].update(paths)
+        if ocsp_http is not None:
+            if matches[0].get('urls') is None:
+                matches[0]['urls'] = {}
+            matches[0]['urls']['ocsp_http'] = ocsp_http
         _save_config(self.config_path, editor, document)
         return {'ca_id': ca_id, 'config_path': self.config_path, **paths}
 
@@ -931,9 +957,12 @@ def run(args: argparse.Namespace, *, progress: CliProgress | None = None) -> Any
             mldsa_variant=args.mldsa_variant, valid_days=args.valid_days)
     if cmd in ('ket-create', 'ocsp-create'):
         create = adcs.create_ket if cmd == 'ket-create' else adcs.create_ocsp
+        kwargs = {}
+        if cmd == 'ocsp-create':
+            kwargs['aia_crl_base_url'] = args.aia_crl_base_url
         return create(args.ca, cn=args.cn, crt_path=args.crt_path,
                       key_path=args.key_path, rsa_bits=args.rsa_bits,
-                      valid_days=args.valid_days)
+                      valid_days=args.valid_days, **kwargs)
     if cmd == 'callback-list':
         return adcs.list_callbacks()
     if cmd == 'config-show':
