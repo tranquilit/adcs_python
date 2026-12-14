@@ -1498,7 +1498,7 @@ def _generate_private_key_for_type(
 def _x509_signature_hash_for_key(key, hash_name: str = "sha256"):
     # Only RSA, ECDSA and DSA take an external hash algorithm.
     # Ed25519, Ed448 and ML-DSA sign with algorithm=None.
-    if isinstance(key, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey, dsa.DSAPrivateKey)):
+    if isinstance(key, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey)):
         return _select_algo(hash_name)
     return None
 
