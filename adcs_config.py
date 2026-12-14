@@ -6,9 +6,12 @@ from ruamel.yaml import YAML
 yaml = YAML(typ="safe")
 import os
 import inspect
+from pathlib import Path
 from typing import Tuple
 
 from asn1crypto import x509 as a_x509, core as a_core
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
 from callback_loader import load_func
 from flags_catalog import FLAG_CATALOG  # canonical table alias -> bitmask
@@ -546,7 +549,23 @@ def load_yaml_conf(path="adcs.yaml", bypass_read_only=False):
         except Exception:
             if not bypass_read_only:
                 raise
-    
+
+        # OCSP signing credentials are loaded once with the CA configuration.
+        if ca.get('ocsp_cert_pem') or ca.get('ocsp_key_pem'):
+            try:
+                if not ca.get('ocsp_cert_pem') or not ca.get('ocsp_key_pem'):
+                    raise ValueError(f"CA '{ca_id}' must define both ocsp_cert_pem and ocsp_key_pem")
+                ca['__ocsp_issuer'] = x509.load_der_x509_certificate(ca['__certificate_der'])
+                cert = x509.load_pem_x509_certificate(Path(ca['ocsp_cert_pem']).read_bytes())
+                key = serialization.load_pem_private_key(Path(ca['ocsp_key_pem']).read_bytes(), password=None)
+                if (key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                        != cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)):
+                    raise ValueError('OCSP signing key does not match certificate')
+                ca['__ocsp_cert_obj'], ca['__ocsp_key_obj'] = cert, key
+            except Exception:
+                if not bypass_read_only:
+                    raise
+
     if conf["cas_list"]:
         conf["default_ca"] = default_ca or conf["cas_list"][0]
 

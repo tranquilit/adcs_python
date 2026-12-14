@@ -1,5 +1,6 @@
 """CRL-backed OCSP responses using dedicated signing credentials."""
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID, CRLEntryExt
 from utils_crt import _load_existing_crl, _x509_signature_hash_for_key
 
 logger = logging.getLogger(__name__)
+_crl_lock = threading.Lock()
 
 
 def error_response(status):
@@ -20,21 +22,47 @@ def error_response(status):
 
 
 def _find_issuer(req, cas):
-    """Use the native OCSP builder to calculate both issuer hashes."""
+    """Use the native OCSP builder to calculate the issuer key hash."""
     for ca in cas:
-        if not ca.get('ocsp_cert_pem') or not ca.get('ocsp_key_pem'):
+        issuer = ca.get('__ocsp_issuer')
+        if issuer is None:
             continue
-        issuer = x509.load_der_x509_certificate(ca['__certificate_der'])
-        # Avoid opening unrelated signing certificates.
         digest = hashes.Hash(req.hash_algorithm)
         digest.update(issuer.subject.public_bytes())
         if digest.finalize() != req.issuer_name_hash:
             continue
-        cert = x509.load_pem_x509_certificate(Path(ca['ocsp_cert_pem']).read_bytes())
-        ref = ocsp.OCSPRequestBuilder().add_certificate(cert, issuer, req.hash_algorithm).build()
-        if (ref.issuer_name_hash, ref.issuer_key_hash) == (req.issuer_name_hash, req.issuer_key_hash):
-            return ca, issuer, cert
+        ref = ocsp.OCSPRequestBuilder().add_certificate(issuer, issuer, req.hash_algorithm).build()
+        if ref.issuer_key_hash == req.issuer_key_hash:
+            return ca, issuer, ca.get('__ocsp_cert_obj')
     return None
+
+
+def _file_fingerprint(path):
+    st = Path(path).stat()
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+
+def _load_cached_crl(ca, issuer):
+    path = ca['crl']['path_crl']
+    with _crl_lock:
+        fingerprint = _file_fingerprint(path)
+        cached = ca.get('__ocsp_crl')
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1]
+        ca.pop('__ocsp_crl', None)
+        crl = _load_existing_crl(path)
+        if crl is None or crl.issuer != issuer.subject or not crl.is_signature_valid(issuer.public_key()):
+            raise ValueError('Missing or invalid CRL')
+        # Only complete, direct, unpartitioned CRLs are supported.
+        for ext in crl.extensions:
+            if (ext.oid in (ExtensionOID.DELTA_CRL_INDICATOR, ExtensionOID.ISSUING_DISTRIBUTION_POINT,
+                            ExtensionOID.FRESHEST_CRL)
+                    or (ext.critical and ext.oid not in (ExtensionOID.AUTHORITY_KEY_IDENTIFIER, ExtensionOID.CRL_NUMBER))):
+                raise ValueError('Unsupported CRL scope or critical extension')
+        if _file_fingerprint(path) != fingerprint:
+            raise ValueError('CRL changed during reload')
+        ca['__ocsp_crl'] = fingerprint, crl
+        return crl
 
 
 def ocsp_response(data, cas):
@@ -68,6 +96,10 @@ def ocsp_response(data, cas):
         ca, issuer, cert = match
         if not hasattr(ocsp.OCSPResponseBuilder, 'add_response_by_hash'):
             raise ValueError('OCSP requires cryptography >= 45')
+        key = ca.get('__ocsp_key_obj')
+        if cert is None or key is None:
+            raise ValueError('OCSP signing credentials are unavailable')
+        crl = _load_cached_crl(ca, issuer)
         now = datetime.now(timezone.utc)
         cert.verify_directly_issued_by(issuer)
         if not all(c.not_valid_before_utc <= now < c.not_valid_after_utc for c in (cert, issuer)):
@@ -76,17 +108,8 @@ def ocsp_response(data, cas):
             raise ValueError('Missing OCSPSigning EKU')
         if not cert.extensions.get_extension_for_class(x509.KeyUsage).value.digital_signature:
             raise ValueError('Missing digitalSignature key usage')
-        key = serialization.load_pem_private_key(Path(ca['ocsp_key_pem']).read_bytes(), password=None)
-        crl = _load_existing_crl(ca['crl']['path_crl'])
-        if (crl is None or crl.issuer != issuer.subject or not crl.is_signature_valid(issuer.public_key())
-                or crl.next_update_utc is None or not crl.last_update_utc <= now < crl.next_update_utc):
+        if crl.next_update_utc is None or not crl.last_update_utc <= now < crl.next_update_utc:
             raise ValueError('Missing, invalid or expired CRL')
-        # Only complete, direct, unpartitioned CRLs are supported.
-        for ext in crl.extensions:
-            if (ext.oid in (ExtensionOID.DELTA_CRL_INDICATOR, ExtensionOID.ISSUING_DISTRIBUTION_POINT,
-                            ExtensionOID.FRESHEST_CRL)
-                    or (ext.critical and ext.oid not in (ExtensionOID.AUTHORITY_KEY_IDENTIFIER, ExtensionOID.CRL_NUMBER))):
-                raise ValueError('Unsupported CRL scope or critical extension')
         revoked = crl.get_revoked_certificate_by_serial_number(req.serial_number)
         reason = None
         if revoked is not None:
