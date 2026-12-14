@@ -356,7 +356,7 @@ def emit_certificate(
     builder = builder.add_extension(cx509.SubjectAlternativeName(san_items), critical=False)
 
     priv = ca["__key_obj"]
-    if isinstance(priv, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey, dsa.DSAPrivateKey)):
+    if isinstance(priv, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey)):
         cert = builder.sign(private_key=priv, algorithm=hashes.SHA512())
     else:
         cert = builder.sign(private_key=priv, algorithm=None)
