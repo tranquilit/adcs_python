@@ -196,8 +196,12 @@ def kerberos_authenticate(auth_header):
         ValueError,
     ) as exc:
         log_event(
-            logger, logging.DEBUG, "kerberos_auth_error",
-            "Kerberos authentication error", outcome="failure",
-            reason="kerberos_error", host=request.host, error_type=type(exc).__name__,
+            logger, logging.WARNING, "kerberos_auth_error",
+            "Kerberos authentication error",
+            outcome="failure",
+            reason="kerberos_error",
+            host=request.host,
+            error_type=type(exc).__name__,
+            error_detail=str(exc),
         )
         return None, None
