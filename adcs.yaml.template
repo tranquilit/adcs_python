@@ -75,6 +75,7 @@ auth:
 ##    display_name: "Intermediate CA"
 ##    urls:
 ##      crl_http:        "http://testadcs.mydomain.lan/crl/ica/intermediate.crl"
+##      ocsp_http:       "http://testadcs.mydomain.lan/ocsp" # Optional, after ocsp create
 ##      ca_issuers_http: "http://testadcs.mydomain.lan/certs/ica/ica.crt.pem"
 ##    pem:
 ##      certificate_path_pem: /var/lib/adcs/pki/certs/ica/ica.crt.pem
@@ -91,6 +92,7 @@ auth:
 ##
 ##    ket_cert_pem: /var/lib/adcs/pki/ket-self/ket.crt.pem
 ##    ket_key_pem:  /var/lib/adcs/pki/ket-self/ket.key.pem
+##    # ocsp_cert_pem and ocsp_key_pem are set by adcs-tool ocsp create.
 ##
 ##    auth_methods:
 ##      - method: kerberos
@@ -105,6 +107,7 @@ auth:
 ##    display_name: "root CA"
 ##    urls:
 ##      crl_http:        "http://testadcs.mydomain.lan/crl/root/ca.crl"
+##      ocsp_http:       "http://testadcs.mydomain.lan/ocsp" # Optional, after ocsp create
 ##      ca_issuers_http: "http://testadcs.mydomain.lan/certs/root/ca.crt.pem"
 ##
 ##    pem:
@@ -122,6 +125,7 @@ auth:
 ##
 ##    ket_cert_pem: /var/lib/adcs/pki/ket-self/ket.crt.pem
 ##    ket_key_pem:  /var/lib/adcs/pki/ket-self/ket.key.pem
+##    # ocsp_cert_pem and ocsp_key_pem are set by adcs-tool ocsp create.
 ##
 ##
 ############### TPM (if not key_path_pem and key_passphrase) ###################

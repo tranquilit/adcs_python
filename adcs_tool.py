@@ -3,7 +3,7 @@
 """Non-interactive ADCS management, sharing data/operations with Textual UI.
 
 No Textual imports: the server can use ``adcs-tool`` without installing a UI.
-CA and KET creation write their YAML configuration directly to adcs.yaml.
+CA, KET and OCSP certificate creation write their YAML configuration directly to adcs.yaml.
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ from adcs_cert_store import (
     list_certificate_rows, parse_order_by,
 )
 from utils_crt import (
-    _cli_find_ca_by_id, _cmd_create_ca, _cmd_create_ket_cert,
+    _cli_find_ca_by_id, _cmd_create_ca, _cmd_create_service_cert,
     _cmd_rotate_if_expiring, revoked_serials_set,
 )
 
@@ -222,13 +222,17 @@ def build_parser(parser_class=FriendlyArgumentParser) -> argparse.ArgumentParser
     add_key_options(cert_issue, rsa_default=3072)
     cert_issue.add_argument('--valid-days', type=int, default=365)
 
-    ket_create = command('ket-create', 'Create a Microsoft CAExchange/KET certificate.')
-    ket_create.add_argument('--ca', '--ca-id', required=True, dest='ca')
-    ket_create.add_argument('--cn')
-    ket_create.add_argument('--crt-path')
-    ket_create.add_argument('--key-path')
-    ket_create.add_argument('--rsa-bits', type=int, default=4096)
-    ket_create.add_argument('--valid-days', type=int, default=3650)
+    for kind, description, bits, days in (
+        ('ket', 'Create a Microsoft CAExchange/KET certificate.', 4096, 3650),
+        ('ocsp', 'Create a dedicated OCSP signing certificate.', 2048, 30),
+    ):
+        service_create = command(f'{kind}-create', description)
+        service_create.add_argument('--ca', '--ca-id', required=True, dest='ca')
+        service_create.add_argument('--cn')
+        service_create.add_argument('--crt-path')
+        service_create.add_argument('--key-path')
+        service_create.add_argument('--rsa-bits', type=int, default=bits)
+        service_create.add_argument('--valid-days', type=int, default=days)
 
     submit = command('csr-submit', 'Submit a CSR through the same enrollment callback as the server.')
     submit.add_argument('--ca', '--signer-ca-id', required=True, dest='ca')
@@ -258,6 +262,7 @@ def build_parser(parser_class=FriendlyArgumentParser) -> argparse.ArgumentParser
         'callback': ('Callback configuration.', {'list': 'callback-list'}),
         'config': ('Global configuration.', {'show': 'config-show'}),
         'ket': ('CAExchange certificate management.', {'create': 'ket-create'}),
+        'ocsp': ('OCSP signing certificate management.', {'create': 'ocsp-create'}),
         'csr': ('Certificate signing requests.', {'submit': 'csr-submit'}),
     }
     # Reuse the internal argument templates without duplicating definitions.
@@ -585,19 +590,31 @@ class AdcsTool:
 
     def create_ket(self, ca_id: str, *, cn=None, crt_path=None, key_path=None,
                    rsa_bits=4096, valid_days=3650) -> dict[str, Any]:
+        return self._create_service_cert('ket', ca_id, cn=cn or f'{ca_id}-Xchg',
+                                         crt_path=crt_path, key_path=key_path,
+                                         rsa_bits=rsa_bits, valid_days=valid_days)
+
+    def create_ocsp(self, ca_id: str, *, cn=None, crt_path=None, key_path=None,
+                    rsa_bits=2048, valid_days=30) -> dict[str, Any]:
+        return self._create_service_cert('ocsp', ca_id, cn=cn or f'{ca_id}-OCSP',
+                                         crt_path=crt_path, key_path=key_path,
+                                         rsa_bits=rsa_bits, valid_days=valid_days)
+
+    def _create_service_cert(self, purpose, ca_id, *, cn, crt_path, key_path,
+                             rsa_bits, valid_days):
         editor, document, cas = _config_yaml(self.config_path)
         matches = [ca for ca in cas if ca_id in (ca.get('id'), ca.get('display_name'))]
         if len(matches) != 1:
             raise ValueError(f"CA '{ca_id}' not found or ambiguous in adcs.yaml")
-        paths = _cmd_create_ket_cert(
-            ca_id=ca_id, common_name=cn or f'{ca_id}-Xchg',
+        paths = _cmd_create_service_cert(
+            purpose=purpose, ca_id=ca_id, common_name=cn,
             conf=self._conf(), crt_path=os.fspath(crt_path) if crt_path is not None else None,
             key_path=os.fspath(key_path) if key_path is not None else None,
             rsa_bits=rsa_bits, valid_days=valid_days,
         )
-        if (set(paths) != {'ket_cert_pem', 'ket_key_pem'}
+        if (set(paths) != {f'{purpose}_cert_pem', f'{purpose}_key_pem'}
                 or not all(isinstance(v, str) and v for v in paths.values())):
-            raise ValueError('Unexpected KET configuration output')
+            raise ValueError(f'Unexpected {purpose.upper()} configuration output')
         matches[0].update(paths)
         _save_config(self.config_path, editor, document)
         return {'ca_id': ca_id, 'config_path': self.config_path, **paths}
@@ -912,10 +929,11 @@ def run(args: argparse.Namespace, *, progress: CliProgress | None = None) -> Any
             crt_path=args.crt_path, key_path=args.key_path, crl_path=args.crl_path,
             rsa_bits=args.rsa_bits, key_type=args.key_type, ec_curve=args.ec_curve,
             mldsa_variant=args.mldsa_variant, valid_days=args.valid_days)
-    if cmd == 'ket-create':
-        return adcs.create_ket(args.ca, cn=args.cn, crt_path=args.crt_path,
-                               key_path=args.key_path, rsa_bits=args.rsa_bits,
-                               valid_days=args.valid_days)
+    if cmd in ('ket-create', 'ocsp-create'):
+        create = adcs.create_ket if cmd == 'ket-create' else adcs.create_ocsp
+        return create(args.ca, cn=args.cn, crt_path=args.crt_path,
+                      key_path=args.key_path, rsa_bits=args.rsa_bits,
+                      valid_days=args.valid_days)
     if cmd == 'callback-list':
         return adcs.list_callbacks()
     if cmd == 'config-show':
@@ -983,8 +1001,8 @@ def _display_result(args: argparse.Namespace, result: Any) -> None:
         result = {**result, 'exit_code': _cli_exit_code(args, result)}
     if cmd == 'ca-create':
         print(f"CA '{result['display_name']}' created successfully (updated {result['config_path']}).")
-    elif cmd == 'ket-create':
-        print(f"KET certificate for CA '{result['ca_id']}' created successfully (updated {result['config_path']}).")
+    elif cmd in ('ket-create', 'ocsp-create'):
+        print(f"{cmd.split('-')[0].upper()} certificate for CA '{result['ca_id']}' created successfully (updated {result['config_path']}).")
     elif cmd == 'ca-list':
         if output_format == 'json':
             _output_structure(result, 'json')
@@ -1240,6 +1258,7 @@ def main(argv=None) -> int:
         labels = {
             'ca-create': 'Creating certificate authority...',
             'ket-create': 'Creating KET certificate...',
+            'ocsp-create': 'Creating OCSP certificate...',
             'certificate-list': 'Preparing certificate cache...',
             'certificate-show': 'Preparing certificate cache...',
             'certificate-revoke': 'Preparing certificate cache...',

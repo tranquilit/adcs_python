@@ -1906,7 +1906,6 @@ def create_ket_cert(
     common_name: str,
     valid_days: int = 7,
     rsa_key_size: int = 2048,
-    subject_dc: Optional[List[str]] = None,
 ) -> Tuple[cx509.Certificate, Any, bytes, bytes]:
     """Generate a Microsoft KET/CAExchange-style certificate signed by the given CA."""
     if not common_name or not common_name.strip():
@@ -1975,7 +1974,42 @@ def create_ket_cert(
     return cert, priv, cert_pem, key_pem
 
 
-def _cmd_create_ket_cert(
+def create_ocsp_cert(*, ca, common_name, valid_days=30, rsa_key_size=2048):
+    """Issue a dedicated, short-lived OCSP signing certificate."""
+    from cryptography.x509 import ocsp
+    if not hasattr(ocsp.OCSPResponseBuilder, 'add_response_by_hash'):
+        raise ValueError("OCSP requires cryptography >= 45")
+    if not common_name.strip() or valid_days <= 0 or rsa_key_size not in (2048, 3072, 4096):
+        raise ValueError("Invalid OCSP certificate name, validity or RSA key size")
+    issuer = cx509.load_der_x509_certificate(ca["__certificate_der"])
+    ca_key = ca["__key_obj"]
+    now = datetime.now(timezone.utc)
+    if not issuer.not_valid_before_utc <= now < issuer.not_valid_after_utc:
+        raise ValueError("CA certificate is not currently valid")
+    key = rsa.generate_private_key(public_exponent=65537, key_size=rsa_key_size)
+    cert = (
+        cx509.CertificateBuilder()
+        .subject_name(cx509.Name([cx509.NameAttribute(NameOID.COMMON_NAME, common_name.strip())]))
+        .issuer_name(issuer.subject)
+        .public_key(key.public_key())
+        .serial_number(cx509.random_serial_number())
+        .not_valid_before(max(now - timedelta(minutes=5), issuer.not_valid_before_utc))
+        .not_valid_after(min(now + timedelta(days=valid_days), issuer.not_valid_after_utc))
+        .add_extension(cx509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(cx509.KeyUsage(True, False, False, False, False, False, False, False, False), critical=True)
+        .add_extension(cx509.ExtendedKeyUsage([cx509.oid.ExtendedKeyUsageOID.OCSP_SIGNING]), critical=False)
+        .add_extension(cx509.OCSPNoCheck(), critical=False)
+        .add_extension(cx509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(cx509.AuthorityKeyIdentifier.from_issuer_public_key(issuer.public_key()), critical=False)
+        .sign(ca_key, _x509_signature_hash_for_key(ca_key))
+    )
+    cert.verify_directly_issued_by(issuer)
+    return cert, key, cert.public_bytes(serialization.Encoding.PEM), key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+
+
+def _cmd_create_service_cert(
     *,
     ca_id: str,
     common_name: str,
@@ -1984,49 +2018,46 @@ def _cmd_create_ket_cert(
     key_path: Optional[str] = None,
     rsa_bits: int = 2048,
     valid_days: int = 7,
-    subject_dc: Optional[List[str]] = None,
+    purpose: str = "ket",
 ) -> Dict[str, str]:
-    try:
-        ca = _cli_find_ca_by_id(conf, ca_id)
-        if not ca:
-            raise LookupError(f"CA not found: {ca_id}")
+    ca = _cli_find_ca_by_id(conf, ca_id)
+    if not ca:
+        raise LookupError(f"CA not found: {ca_id}")
 
-        if not common_name.strip():
-            raise ValueError("--cn is required with --create-ket-cert")
-        if int(rsa_bits) not in (2048, 3072, 4096):
-            raise ValueError("--rsa-bits must be one of: 2048, 3072, 4096")
-        if int(valid_days) <= 0:
-            raise ValueError("--valid-days must be > 0")
+    if not common_name.strip():
+        raise ValueError("--cn must not be empty")
+    if int(rsa_bits) not in (2048, 3072, 4096):
+        raise ValueError("--rsa-bits must be one of: 2048, 3072, 4096")
+    if int(valid_days) <= 0:
+        raise ValueError("--valid-days must be > 0")
 
-        certs_dir, private_dir = _resolve_storage_paths_from_ca(ca)
-        os.makedirs(certs_dir, exist_ok=True)
-        os.makedirs(private_dir, exist_ok=True)
+    certs_dir, private_dir = _resolve_storage_paths_from_ca(ca)
+    os.makedirs(certs_dir, exist_ok=True)
+    os.makedirs(private_dir, exist_ok=True)
 
-        _cert_obj, _key_obj, cert_pem, key_pem = create_ket_cert(
-            ca=ca,
-            common_name=common_name.strip(),
-            valid_days=int(valid_days),
-            rsa_key_size=int(rsa_bits),
-            subject_dc=subject_dc or [],
-        )
+    create = create_ocsp_cert if purpose == "ocsp" else create_ket_cert
+    _cert_obj, _key_obj, cert_pem, key_pem = create(
+        ca=ca,
+        common_name=common_name.strip(),
+        valid_days=int(valid_days),
+        rsa_key_size=int(rsa_bits),
+    )
 
-        request_id = uuid.uuid4().int
-        storage_crt_path = os.path.join(certs_dir, f"{request_id}.pem")
-        storage_key_path = os.path.join(private_dir, f"{request_id}.key.pem")
+    request_id = uuid.uuid4().int
+    storage_crt_path = os.path.join(certs_dir, f"{request_id}.pem")
+    storage_key_path = os.path.join(private_dir, f"{request_id}.key.pem")
 
-        fullchain_pem = _compose_fullchain_pem(cert_pem, conf=conf, ca=ca)
+    fullchain_pem = _compose_fullchain_pem(cert_pem, conf=conf, ca=ca)
 
-        _atomic_write(storage_crt_path, fullchain_pem, mode=0o644)
-        _atomic_write(storage_key_path, key_pem, mode=0o640)
+    _atomic_write(storage_crt_path, fullchain_pem, mode=0o644)
+    _atomic_write(storage_key_path, key_pem, mode=0o640)
 
-        if crt_path:
-            _copy_if_different(storage_crt_path, crt_path, mode=0o644)
-        if key_path:
-            _copy_if_different(storage_key_path, key_path, mode=0o640)
-        return {'ket_cert_pem': storage_crt_path, 'ket_key_pem': storage_key_path}
+    if crt_path:
+        _copy_if_different(storage_crt_path, crt_path, mode=0o644)
+    if key_path:
+        _copy_if_different(storage_key_path, key_path, mode=0o640)
+    return {f'{purpose}_cert_pem': storage_crt_path, f'{purpose}_key_pem': storage_key_path}
 
-    except Exception:
-        raise
 
 def _read_all_bytes(paths: list[str]) -> bytes:
     out = b""

@@ -12,6 +12,8 @@ import textwrap
 from defusedxml import ElementTree as ET  # anti-XXE / billion-laughs
 
 from cryptography import x509 as cx509
+from cryptography.x509 import ocsp
+from adcs_ocsp import ocsp_response, error_response
 from cryptography.hazmat.primitives import hashes, serialization
 
 from decoratorauth import auth_required
@@ -110,6 +112,27 @@ def _ca_allows_auth_method(ca: dict, auth_method: str) -> bool:
 
 
 # ---------------- Endpoints ----------------
+
+@app.post('/ocsp')
+@app.get('/ocsp/<path:encoded>')
+def ocsp_service(encoded=None):
+    # OCSP is public; do not use the enrollment authentication decorator.
+    try:
+        if encoded is not None:
+            if len(encoded) > 8192:
+                raise ValueError('OCSP request too large')
+            data = base64.b64decode(encoded, validate=True)
+        else:
+            data = request.stream.read(4097)
+        if not data or len(data) > 4096:
+            raise ValueError('Invalid OCSP request size')
+    except (ValueError, OSError):
+        body = error_response(ocsp.OCSPResponseStatus.MALFORMED_REQUEST)
+    else:
+        body = ocsp_response(data, app.confadcs.get('cas_list', []))
+    return Response(body, mimetype='application/ocsp-response',
+                    headers={'Cache-Control': 'no-store'})
+
 
 @app.route('/CEP', methods=['POST', 'GET'])
 @app.route('/ADPolicyProvider_CEP_Kerberos/service.svc/CEP', methods=['POST', 'GET'])

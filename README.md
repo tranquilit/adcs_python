@@ -541,7 +541,7 @@ current CRL, not a stale SQLite flag.
 New certificate issuance and the other previously available non-interactive
 operations are available as `ca create`, `certificate issue`, `ket create`,
 `csr submit` and `certificate rotate`. See each subcommand's `--help` for
-parameters. `ca create` and `ket create` update `adcs.yaml` directly.
+parameters. `ca create`, `ket create` and `ocsp create` update `adcs.yaml` directly.
 For a custom configuration file, pass
 `--confadcs /path/to/adcs.yaml` before the command or after the command family (for example, `adcs-tool --confadcs /etc/adcs/adcs.yaml ca list`).
 
