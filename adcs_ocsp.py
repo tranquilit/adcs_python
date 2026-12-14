@@ -3,6 +3,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from asn1crypto import ocsp as asn1_ocsp
 from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
@@ -43,9 +44,21 @@ def ocsp_response(data, cas):
         # Accessing the hash algorithm also rejects unsupported CertID algorithms.
         req.hash_algorithm
         for ext in req.extensions:
-            if ext.critical and not isinstance(ext.value, x509.OCSPNonce):
+            if isinstance(ext.value, x509.OCSPNonce):
+                # RFC 9654: reject empty nonces and nonces longer than 128 octets.
+                if not 1 <= len(ext.value.nonce) <= 128:
+                    raise ValueError('Invalid OCSP nonce length')
+            elif ext.critical:
                 raise ValueError('Unsupported critical OCSP request extension')
-    except (ValueError, UnsupportedAlgorithm, x509.DuplicateExtension):
+        # cryptography does not expose singleRequestExtensions. No critical
+        # extension at this level is supported by this responder.
+        requests = asn1_ocsp.OCSPRequest.load(data, strict=True)['tbs_request']['request_list']
+        if len(requests) != 1:
+            raise ValueError('Only one certificate per OCSP request is supported')
+        for ext in requests[0]['single_request_extensions']:
+            if ext['critical'].native:
+                raise ValueError('Unsupported critical OCSP single request extension')
+    except (ValueError, UnsupportedAlgorithm, x509.DuplicateExtension, NotImplementedError):
         return error_response(ocsp.OCSPResponseStatus.MALFORMED_REQUEST)
 
     try:
