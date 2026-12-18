@@ -101,11 +101,30 @@ def _pac_info_from_context(context):
 
 
 def kerberos_authenticate(auth_header):
-    if not auth_header or not auth_header.startswith("Negotiate "):
+    if not auth_header:
+        return None, None
+    if auth_header == "Negotiate":
+        log_event(
+            logger, logging.WARNING, "kerberos_empty_token",
+            "Kerberos Negotiate token is missing",
+            outcome="failure", reason="empty_negotiate_token",
+        )
+        return None, None
+    if not auth_header.startswith("Negotiate "):
+        log_event(
+            logger, logging.WARNING, "kerberos_invalid_scheme",
+            "Authorization scheme is not supported for Kerberos",
+            outcome="failure", reason="unsupported_authorization_scheme",
+        )
         return None, None
     token_b64 = auth_header[len("Negotiate "):].strip()
 
     if not token_b64:
+        log_event(
+            logger, logging.WARNING, "kerberos_empty_token",
+            "Kerberos Negotiate token is missing",
+            outcome="failure", reason="empty_negotiate_token",
+        )
         return None, None
 
     try:
@@ -151,10 +170,28 @@ def kerberos_authenticate(auth_header):
         # SPNEGO/GSSAPI can require more than one exchange.
         # Return the server token even if the context is not complete yet.
         if not context.complete:
+            if response_token:
+                # An intermediate response is normal SPNEGO protocol flow.
+                log_event(
+                    logger, logging.INFO, "kerberos_context_incomplete",
+                    "Kerberos negotiation requires another exchange",
+                    outcome="Pending", reason="continuation_required",
+                )
+            else:
+                log_event(
+                    logger, logging.WARNING, "kerberos_context_incomplete",
+                    "Kerberos context incomplete without a continuation token",
+                    outcome="failure", reason="incomplete_context_no_response",
+                )
             return None, response_token
 
         # Only accept a completed Kerberos mechanism (never NTLM or another GSS mechanism).
         if context.mech != gssapi.MechType.kerberos:
+            log_event(
+                logger, logging.WARNING, "kerberos_invalid_mechanism",
+                "Negotiated GSSAPI mechanism is not Kerberos",
+                outcome="failure", reason="non_kerberos_mechanism",
+            )
             return None, response_token
 
         if cbt_mode != "off":
@@ -180,6 +217,11 @@ def kerberos_authenticate(auth_header):
         initiator_name = context.initiator_name
 
         if initiator_name is None:
+            log_event(
+                logger, logging.WARNING, "kerberos_missing_initiator",
+                "Kerberos context has no initiator identity",
+                outcome="failure", reason="missing_initiator",
+            )
             return None, response_token
 
         user = str(initiator_name)

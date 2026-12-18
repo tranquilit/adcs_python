@@ -77,6 +77,11 @@ _EVENT_SPECS = {
     "authentication_failed": ("Authentication", "Authenticate"),
     "authentication_succeeded": ("Authentication", "Authenticate"),
     "kerberos_auth_error": ("Authentication", "Kerberos"),
+    "kerberos_invalid_scheme": ("Authentication", "Kerberos"),
+    "kerberos_empty_token": ("Authentication", "Kerberos"),
+    "kerberos_context_incomplete": ("Authentication", "Kerberos"),
+    "kerberos_invalid_mechanism": ("Authentication", "Kerberos"),
+    "kerberos_missing_initiator": ("Authentication", "Kerberos"),
     "callback_exception": ("Callback", "Execute"),
     "cep_policy_request": ("CEP", "PolicyRequest"),
     "cep_request_rejected": ("CEP", "Request"),
@@ -691,6 +696,10 @@ def _sanitize_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
 def _sanitize_field(key: str, value: Any, *, depth: int = 0) -> Any:
     # Boolean/metadata presence flags are safe and useful to the SOC; the
     # secret itself must still never be logged.
+    # This exact configuration flag is not a password. Only permit an actual
+    # boolean; unexpected values remain subject to normal secret redaction.
+    if key == "enabled_username_password" and isinstance(value, bool):
+        return value
     if not key.lower().endswith("_present") and _SENSITIVE_FIELD_RE.search(key):
         return "[REDACTED]"
     return _json_safe_value(value, depth=depth)
