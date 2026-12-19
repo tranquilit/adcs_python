@@ -14,6 +14,7 @@ from typing import Tuple, Iterable, List, Optional, Dict, Any, Set
 from datetime import datetime, timezone, timedelta
 
 from cryptography import x509 as cx509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.x509.oid import NameOID, ObjectIdentifier
 from cryptography.hazmat.primitives import hashes, serialization
 from asn1crypto import core as a_core
@@ -481,7 +482,19 @@ OID_MS_UPN = "1.3.6.1.4.1.311.20.2.3"
 OID_MS_AD_GUID = "1.3.6.1.4.1.311.25.1"
 OID_MS_APPLICATION_POLICIES = "1.3.6.1.4.1.311.21.10"
 
+# RFC 9935, section 3. Display only, not enrollment or signature algorithms.
+OID_MLKEM_512 = "2.16.840.1.101.3.4.4.1"
+OID_MLKEM_768 = "2.16.840.1.101.3.4.4.2"
+OID_MLKEM_1024 = "2.16.840.1.101.3.4.4.3"
+
+ML_KEM_PUBLIC_KEY_OIDS = {
+    OID_MLKEM_512: "ML-KEM-512",
+    OID_MLKEM_768: "ML-KEM-768",
+    OID_MLKEM_1024: "ML-KEM-1024",
+}
+
 _KNOWN_OID_NAMES = {
+    **ML_KEM_PUBLIC_KEY_OIDS,
     OID_MS_CERT_TEMPLATE_NAME: "Microsoft Certificate Template Name",
     OID_MS_CERT_TEMPLATE_INFO: "Microsoft Certificate Template Information",
     OID_MS_NTDS_CA_SECURITY: "Microsoft NTDS CA Security Extension",
@@ -714,11 +727,16 @@ def _cert_subject_public_key_oid(cert: cx509.Certificate) -> Optional[str]:
 
 
 def get_public_key_info(cert: cx509.Certificate) -> Tuple[str, Optional[int]]:
-    """Return ('RSA', bits) | ('EC(name)', None) | ('DSA', bits) | ('ML-DSA-*', None) | (class_name, None)."""
+    """Return the public key algorithm label and key size when applicable."""
+    oid = getattr(getattr(cert, "public_key_algorithm_oid", None), "dotted_string", None)
+    if oid in ML_KEM_PUBLIC_KEY_OIDS:
+        return (ML_KEM_PUBLIC_KEY_OIDS[oid], None)
     try:
         pk = cert.public_key()
-    except ValueError:
-        oid = _cert_subject_public_key_oid(cert)
+    except (ValueError, UnsupportedAlgorithm):
+        oid = oid or _cert_subject_public_key_oid(cert)
+        if oid in ML_KEM_PUBLIC_KEY_OIDS:
+            return (ML_KEM_PUBLIC_KEY_OIDS[oid], None)
         if oid in ML_DSA_PUBLIC_KEY_OIDS:
             return (ML_DSA_PUBLIC_KEY_OIDS[oid], None)
         if oid:

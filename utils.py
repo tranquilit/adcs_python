@@ -44,7 +44,7 @@ try:
 except ImportError:  # cryptography versions without ML-DSA support
     mldsa = None
 from cryptography.x509.oid import ObjectIdentifier as CObjectIdentifier
-from utils_crt import is_certificate_revoked_by_crl
+from utils_crt import ML_KEM_PUBLIC_KEY_OIDS, is_certificate_revoked_by_crl
 
 # Samba is optional: only the legacy search_user() uses it.
 try:
@@ -1986,7 +1986,7 @@ def build_get_policies_response(
         521: {"value": "1.3.132.0.35",       "group": 3, "default_name": "ECDH_P521"},
     }
 
-    # --- Supported algorithms (RSA/DSA/ML-DSA are single OID entries) ---
+    # --- Supported algorithms (RSA/DSA/ML-DSA/ML-KEM are single OID entries) ---
     ALGO_OIDS = {
         "rsa": {"value": "1.2.840.113549.1.1.1", "group": 3, "default_name": "RSA"},
         "dsa": {"value": "1.2.840.10040.4.1",    "group": 3, "default_name": "DSA"},
@@ -1995,6 +1995,12 @@ def build_get_policies_response(
         "ml-dsa-44": {"value": "2.16.840.1.101.3.4.3.17", "group": 3, "default_name": "ML-DSA-44"},
         "ml-dsa-65": {"value": "2.16.840.1.101.3.4.3.18", "group": 3, "default_name": "ML-DSA-65"},
         "ml-dsa-87": {"value": "2.16.840.1.101.3.4.3.19", "group": 3, "default_name": "ML-DSA-87"},
+
+        # RFC 9935. Advertise only when explicitly selected by a template.
+        **{
+            name.lower(): {"value": oid, "group": 3, "default_name": name}
+            for oid, name in ML_KEM_PUBLIC_KEY_OIDS.items()
+        },
 
         # ecc handled separately via curves + minimalKeyLength (+ keySpec for ECDH)
     }
@@ -2095,7 +2101,7 @@ def build_get_policies_response(
         pk_perms = ET.SubElement(pka, ET.QName(NS_EP['ep'], 'permissions'))
         set_xsi_nil(pk_perms, True)
 
-        # --- algorithmOIDReference (RSA/ECDSA/ECDH/DSA/ML-DSA) ---
+        # --- algorithmOIDReference (RSA/ECDSA/ECDH/DSA/ML-DSA/ML-KEM) ---
         algo = (
             t.get("private_key_attributes", {})
             .get("algorithm", "")
@@ -2104,6 +2110,9 @@ def build_get_policies_response(
             .replace("_", "-")
         )
         algo_aliases = {
+            "mlkem512": "ml-kem-512",
+            "mlkem768": "ml-kem-768",
+            "mlkem1024": "ml-kem-1024",
             "mldsa44": "ml-dsa-44",
             "mldsa65": "ml-dsa-65",
             "mldsa87": "ml-dsa-87",
