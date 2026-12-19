@@ -2227,9 +2227,11 @@ def build_get_policies_response(
         #   1) t["hash_algorithm"] (ex: "SHA256") -> allocate OID + set ref
         #   2) fallback: t["flags"]["hash_algorithm_oid_reference"] (existing behavior)
         desired_hash = (t.get("hash_algorithm") or t.get("flags", {}).get("hash_algorithm") or "").strip()
-        hash_ref = None
 
-        if desired_hash:
+        if desired_hash.upper() == "NOHASH" and algo in ("ml-dsa-44", "ml-dsa-65", "ml-dsa-87"):
+            # Explicit NoHash publishes nil even when flags contain an old OID reference.
+            hash_ref = None
+        elif desired_hash:
             key = desired_hash.upper()
             if key not in HASH_OIDS:
                 raise ValueError(f"Unsupported hash_algorithm='{desired_hash}'. Expected one of {', '.join(HASH_OIDS.keys())}")
