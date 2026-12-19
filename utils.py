@@ -1986,6 +1986,16 @@ def build_get_policies_response(
         521: {"value": "1.3.132.0.35",       "group": 3, "default_name": "ECDH_P521"},
     }
 
+    # XCEP defaults in public-key bits. ML-KEM remains provisional for Windows.
+    pq_key_bits = {
+        "ml-dsa-44": 10496,
+        "ml-dsa-65": 15616,
+        "ml-dsa-87": 20736,
+        "ml-kem-512": 6400,
+        "ml-kem-768": 9472,
+        "ml-kem-1024": 12544,
+    }
+
     # --- Supported algorithms (RSA/DSA/ML-DSA/ML-KEM are single OID entries) ---
     ALGO_OIDS = {
         "rsa": {"value": "1.2.840.113549.1.1.1", "group": 3, "default_name": "RSA"},
@@ -2091,16 +2101,6 @@ def build_get_policies_response(
         text(ET.SubElement(perm, ET.QName(NS_EP['ep'], 'enroll')), tbool(t["permissions"]["enroll"]))
         text(ET.SubElement(perm, ET.QName(NS_EP['ep'], 'autoEnroll')), tbool(t["permissions"]["auto_enroll"]))
 
-        pka = ET.SubElement(attrs, ET.QName(NS_EP['ep'], 'privateKeyAttributes'))
-        text(ET.SubElement(pka, ET.QName(NS_EP['ep'], 'minimalKeyLength')), t["private_key_attributes"]["minimal_key_length"])
-        text(ET.SubElement(pka, ET.QName(NS_EP['ep'], 'keySpec')), t["private_key_attributes"]["key_spec"])
-
-        kup = ET.SubElement(pka, ET.QName(NS_EP['ep'], 'keyUsageProperty'))
-        set_xsi_nil(kup, True)
-
-        pk_perms = ET.SubElement(pka, ET.QName(NS_EP['ep'], 'permissions'))
-        set_xsi_nil(pk_perms, True)
-
         # --- algorithmOIDReference (RSA/ECDSA/ECDH/DSA/ML-DSA/ML-KEM) ---
         algo = (
             t.get("private_key_attributes", {})
@@ -2118,6 +2118,22 @@ def build_get_policies_response(
             "mldsa87": "ml-dsa-87",
         }
         algo = algo_aliases.get(algo.replace("-", ""), algo)
+
+        key_attrs = t["private_key_attributes"]
+        if "minimal_key_length" in key_attrs or algo not in pq_key_bits:
+            minimal_key_length = key_attrs["minimal_key_length"]
+        else:
+            minimal_key_length = pq_key_bits[algo]
+
+        pka = ET.SubElement(attrs, ET.QName(NS_EP['ep'], 'privateKeyAttributes'))
+        text(ET.SubElement(pka, ET.QName(NS_EP['ep'], 'minimalKeyLength')), minimal_key_length)
+        text(ET.SubElement(pka, ET.QName(NS_EP['ep'], 'keySpec')), t["private_key_attributes"]["key_spec"])
+
+        kup = ET.SubElement(pka, ET.QName(NS_EP['ep'], 'keyUsageProperty'))
+        set_xsi_nil(kup, True)
+
+        pk_perms = ET.SubElement(pka, ET.QName(NS_EP['ep'], 'permissions'))
+        set_xsi_nil(pk_perms, True)
 
         # Decide EC signature vs key-exchange:
         # - If algo explicitly "ecdh" => ECDH
