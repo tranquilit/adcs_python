@@ -520,7 +520,6 @@ class AdcsTool:
         return load_yaml_conf(
             self.config_path,
             bypass_read_only=read_only,
-            load_kerberos_cbt=False,
         )
 
     def _record(self, conf: Dict[str, Any], ca_id: str, serial: str):

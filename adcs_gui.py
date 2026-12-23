@@ -1148,7 +1148,6 @@ class ADCSApp(App):
             self.confadcs = load_yaml_conf(
                 self.confadcs_path,
                 bypass_read_only=True,
-                load_kerberos_cbt=False,
             )
         except Exception as e:
             self.notify(f"Unable to load adcs.yaml: {e}", severity="error")

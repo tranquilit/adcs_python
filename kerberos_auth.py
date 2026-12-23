@@ -14,6 +14,7 @@ import gssapi
 from flask import current_app, g, request
 
 from adcs_logging import get_logger, log_event
+from kerberos_cbt import tls_server_end_point_application_data
 
 # The submodule has a src/ layout, and is not a Debian Python package.
 _DECODER_SRC = Path(__file__).resolve().parent / "vendor/py-mspack-decoder/src"
@@ -156,7 +157,9 @@ def kerberos_authenticate(auth_header):
         context_kwargs = {"creds": server_creds, "usage": "accept"}
         if cbt_mode != "off":
             context_kwargs["channel_bindings"] = gssapi.raw.ChannelBindings(
-                application_data=conf["kerberos_cbt_app_data"],
+                application_data=tls_server_end_point_application_data(
+                    conf["kerberos_cbt_cert_path"]
+                ),
             )
         context = gssapi.SecurityContext(**context_kwargs)
 
@@ -235,6 +238,7 @@ def kerberos_authenticate(auth_header):
         gssapi.exceptions.GSSError,
         binascii.Error,
         UnicodeEncodeError,
+        OSError,
         ValueError,
     ) as exc:
         log_event(

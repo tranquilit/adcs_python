@@ -1,10 +1,11 @@
 """RFC 5929 TLS server-end-point channel binding for nginx TLS offload.
 
 Read the *public leaf certificate* nginx serves, not its private key. The
-certificate is loaded once on application startup by adcs_config.
+CBT is cached until the certificate file's modification time changes.
 """
 
 import re
+from functools import lru_cache
 from pathlib import Path
 
 from cryptography import x509
@@ -17,11 +18,16 @@ _LEAF_CERT = re.compile(
 
 
 def tls_server_end_point_application_data(certificate_path: str) -> bytes:
+    return _cached_cbt(certificate_path, Path(certificate_path).stat().st_mtime_ns)
+
+
+@lru_cache(maxsize=1)
+def _cached_cbt(certificate_path: str, mtime: int) -> bytes:
     """Return GSS channel bindings application_data for a TLS leaf cert.
 
     RFC 5929 section 4.1: use the certificate signature hash algorithm;
     MD5 and SHA-1 signatures are upgraded to SHA-256. Unsupported signature
-    algorithms must fail startup, not disable CBT.
+    algorithms must fail authentication, not disable CBT.
     """
     pem = Path(certificate_path).read_bytes()
     match = _LEAF_CERT.search(pem)

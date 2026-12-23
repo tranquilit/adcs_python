@@ -337,16 +337,14 @@ def _load_ca_key(ca: dict):
     )
 
 
-def load_yaml_conf(path="adcs.yaml", bypass_read_only=False, *, load_kerberos_cbt=True):
+def load_yaml_conf(path="adcs.yaml", bypass_read_only=False):
     """
     Load adcs.yaml, read global config and CAs, and record
     ONLY template declarations (callbacks) without building them.
     Templates will be built on demand (CEP/CES) via
     build_templates_for_policy_response(...).
 
-    Local administration tools can set load_kerberos_cbt=False to skip
-    reading the nginx certificate before initial provisioning. Server
-    startup must keep the default True.
+    The nginx certificate is loaded on demand during Kerberos authentication.
     """
     #from cryptography.hazmat.primitives import serialization
 
@@ -430,7 +428,7 @@ def load_yaml_conf(path="adcs.yaml", bypass_read_only=False, *, load_kerberos_cb
         cb_func = cb.get("func",'check_auth')
         conf["auth_callbacks"] = {"path": cb_path, "func": cb_func}
 
-    # Fail startup if the configured TLS endpoint cannot be bound reliably.
+    # Validate CBT settings; the certificate is loaded on demand.
     # Never derive CBT values from HTTP headers; they are client controlled.
     if conf['kerberos_cbt_mode'] != 'off':
         if not conf['auth_kerberos']:
@@ -438,9 +436,6 @@ def load_yaml_conf(path="adcs.yaml", bypass_read_only=False, *, load_kerberos_cb
         cert_path = conf['kerberos_cbt_cert_path']
         if not isinstance(cert_path, str) or not os.path.isabs(cert_path):
             raise ValueError("auth.kerberos_cbt_cert_path must be an absolute certificate path")
-        if load_kerberos_cbt:
-            from kerberos_cbt import tls_server_end_point_application_data
-            conf['kerberos_cbt_app_data'] = tls_server_end_point_application_data(cert_path)
 
     # Global fallbacks for storage
     conf["path_cert_fallback"] = storage_paths_global.get("cert_dir", "/tmp/certs")
