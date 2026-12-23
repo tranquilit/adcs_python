@@ -437,8 +437,14 @@ def _verify_pending_challenge_response(
     if not hmac.compare_digest(clear, expected_secret):
         raise ValueError("TPM challenge response does not match the pending secret")
 
-    _delete_pending_challenge(safe_request_id, pending_dir)
+    result = _restore_tpm_result(pending_challenge, safe_request_id)
+    pending_challenge["verified"] = True
+    pending_challenge.pop("secret_b64", None)
+    _save_pending_challenge(safe_request_id, pending_challenge, pending_dir)
+    return result
 
+
+def _restore_tpm_result(pending_challenge: dict, safe_request_id: str) -> dict:
     ek_cert, ek_pub = _restore_ek_materials(pending_challenge)
     ek_cert_sha256 = _cert_sha256(ek_cert)
     ek_public_key_identity_sha256 = _ek_pub_sha256(ek_pub) or ""
@@ -632,7 +638,9 @@ def verify_tpm_for_template(
             max_age_seconds=pending_challenge_max_age_seconds,
         )
 
-    if request_id is not None and _load_pending_challenge(request_id, pending_dir) is not None:
+    if request_id is not None and (pending_challenge := _load_pending_challenge(request_id, pending_dir)) is not None:
+        if pending_challenge.get("verified") is True:
+            return _restore_tpm_result(pending_challenge, _normalize_request_id(request_id))
         raise ValueError(
             "A pending TPM challenge already exists for this request_id; submit the response via challenge_response_der"
         )

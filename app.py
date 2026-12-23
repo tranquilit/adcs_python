@@ -31,7 +31,7 @@ from utils import (
 
 from adcs_config import load_yaml_conf, build_templates_for_policy_response, _call_callback_with_params
 from callback_loader import load_func
-from tpm_support import verify_tpm_for_template
+from tpm_support import verify_tpm_for_template, _delete_pending_challenge
 from adcs_logging import (
     configure_logging,
     get_logger,
@@ -836,6 +836,9 @@ def ces_service(CAID):
                 error_type=type(exc).__name__,
             )
             raise
+
+    if status in ("issued", "denied"):
+        _delete_pending_challenge(request_id, app.confadcs["tpm_pending_dir"])
 
     if status in ("pending", "denied"):
         status_text = (
