@@ -1305,6 +1305,27 @@ def _atomic_write(path: str, data: bytes, mode=None) -> None:
             pass
 
 
+def _write_deployed_file(path: str, data: bytes, mode: int) -> None:
+    """Keep the existing inode; apply mode only when creating the file."""
+    path = os.path.realpath(path)
+    flags = os.O_WRONLY | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+    except FileExistsError:
+        fd = os.open(path, flags)
+        created = False
+    with os.fdopen(fd, "wb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError(f"Not a regular file: {path}")
+        f.write(data)
+        f.flush()
+        f.truncate()
+        if created:
+            os.fchmod(f.fileno(), mode)
+        os.fsync(f.fileno())
+
+
 def _copy_if_different(src: str, dst: Optional[str], mode: Optional[int] = None) -> None:
     if not dst:
         return
@@ -1407,7 +1428,7 @@ def _cmd_rotate_if_expiring(
         or os.path.dirname(key_path)
     )
 
-    _atomic_write(os.path.join(cert_storage_dir, f"{request_id}.pem"), cert_pem)
+    _atomic_write(os.path.join(cert_storage_dir, f"{request_id}.pem"), cert_pem, mode=0o644)
 
     fullchain = _compose_fullchain_pem(
         cert_pem,
@@ -1416,12 +1437,12 @@ def _cmd_rotate_if_expiring(
     )
 
     if write_fullchain_to_crt:
-        _atomic_write(crt_path, fullchain)
+        _write_deployed_file(crt_path, fullchain, mode=0o644)
     else:
-        _atomic_write(crt_path, cert_pem)
+        _write_deployed_file(crt_path, cert_pem, mode=0o644)
 
     _atomic_write(os.path.join(private_storage_dir, f"{request_id}.key.pem"), key_pem, mode=stat.S_IRUSR | stat.S_IWUSR)
-    _atomic_write(key_path, key_pem, mode=stat.S_IRUSR | stat.S_IWUSR)
+    _write_deployed_file(key_path, key_pem, mode=0o600)
 
     return {'ca_id': ca_id, 'rotated': True, 'days_left': days_left,
             'threshold_days': threshold_days, 'certificate_path': crt_path,

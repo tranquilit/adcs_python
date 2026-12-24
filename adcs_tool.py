@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import stat
+import subprocess
 import tempfile
 from io import StringIO
 from datetime import datetime
@@ -253,6 +254,7 @@ def build_parser(parser_class=FriendlyArgumentParser) -> argparse.ArgumentParser
     rotate.add_argument('--threshold-days', type=int, default=30)
     rotate.add_argument('--valid-days', type=int, default=365)
     rotate.add_argument('--no-write-fullchain-to-crt', action='store_true')
+    rotate.add_argument('--restart-service', help='Restart this systemd service after a successful renewal.')
     # Public commands are exclusively hierarchical; templates share arguments.
     groups = {
         'ca': ('Certificate authority management.', {'list': 'ca-list', 'show': 'ca-show', 'create': 'ca-create'}),
@@ -1016,10 +1018,22 @@ def run(args: argparse.Namespace, *, progress: CliProgress | None = None) -> Any
         return adcs.submit_csr(args.ca, args.username, csr_data,
                                template_oid=args.template_oid, template_name=args.template_name)
     if cmd == 'certificate-rotate':
-        return adcs.rotate_certificate(args.ca, args.crt_path, args.key_path,
+        service = getattr(args, 'restart_service', None)
+        if service is not None and (not service or service.startswith('-') or any(c in service for c in '*?[]')):
+            raise ValueError('Provide a single systemd service name.')
+        if service and not service.endswith('.service'):
+            service += '.service'
+        result = adcs.rotate_certificate(args.ca, args.crt_path, args.key_path,
                                        threshold_days=args.threshold_days,
                                        valid_days=args.valid_days,
                                        write_fullchain_to_crt=not args.no_write_fullchain_to_crt)
+        if result['rotated'] and service:
+            try:
+                subprocess.run(['systemctl', '--no-ask-password', 'restart', '--', service], check=True)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                raise OSError(f'Certificate renewed, but restart of {service} failed: {exc}') from exc
+            result['restarted_service'] = service
+        return result
     raise ValueError(f'Unknown command: {cmd}')
 
 
@@ -1170,6 +1184,8 @@ def _display_result(args: argparse.Namespace, result: Any) -> None:
         if result['rotated']:
             print(f"ROTATED: cert replaced at '{result['certificate_path']}', key replaced at '{result['key_path']}' "
                   f"(days left was {result['days_left']} <= threshold {result['threshold_days']})")
+            if result.get('restarted_service'):
+                print(f"SERVICE RESTARTED: {result['restarted_service']}")
         else:
             print(f"OK: {result['days_left']} days left (> {result['threshold_days']}); no rotation needed.")
 

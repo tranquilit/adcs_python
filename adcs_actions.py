@@ -7,8 +7,6 @@ No imports from Textual or from the command-line interface are allowed here.
 from __future__ import annotations
 import base64
 import os
-import shutil
-import stat
 import textwrap
 import uuid
 from datetime import datetime, timezone
@@ -20,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa, ec
 from adcs_config import build_templates_for_policy_response, _call_callback_with_params
 from callback_loader import load_func
 from utils_crt import (
-    _cli_find_ca_by_id, _cmd_resign_crl, _compose_fullchain_pem,
+    _cli_find_ca_by_id, _cmd_resign_crl, _compose_fullchain_pem, _write_deployed_file,
     issue_cert_with_new_key, revoke, unrevoke, resign_crl,
     revoked_serials_set, load_certificate_file,
 )
@@ -345,13 +343,10 @@ def issue_certificate(
     os.makedirs(os.path.dirname(os.path.abspath(final_key)), exist_ok=True)
     if crt_path:
         os.makedirs(os.path.dirname(os.path.abspath(crt_path)), exist_ok=True)
-    with open(stored_cert, 'wb') as f:
-        f.write(output_pem)
+    _write_deployed_file(stored_cert, output_pem, mode=0o644)
     if crt_path and os.path.realpath(crt_path) != os.path.realpath(stored_cert):
-        shutil.copy2(stored_cert, crt_path)
-    with open(final_key, 'wb') as f:
-        f.write(key_pem)
-    os.chmod(final_key, stat.S_IRUSR | stat.S_IWUSR)
+        _write_deployed_file(crt_path, output_pem, mode=0o644)
+    _write_deployed_file(final_key, key_pem, mode=0o600)
     if isinstance(priv, rsa.RSAPrivateKey):
         key_details = {'key_type': 'rsa', 'rsa_bits': priv.key_size}
     elif isinstance(priv, ec.EllipticCurvePrivateKey):
