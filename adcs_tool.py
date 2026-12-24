@@ -36,7 +36,7 @@ from adcs_actions import (
     change_revocation, delete_certificate, resign_ca_crl,
 )
 from adcs_cert_store import (
-    MAX_ROWS_DEFAULT, ORDER_BY_FIELDS, _resolve_storage_paths_from_ca,
+    MAX_ROWS_DEFAULT, DEFAULT_EXPIRY_DAYS, ORDER_BY_FIELDS, _resolve_storage_paths_from_ca,
     _sync_certificate_cache, cached_certificate_by_serial,
     list_certificate_rows, parse_order_by,
 )
@@ -135,7 +135,9 @@ def build_parser(parser_class=FriendlyArgumentParser) -> argparse.ArgumentParser
                            help='Optional for listing: --status, --revocation and --search always apply.')
     cert_list.add_argument('--search', '--query', default='', help='Case-insensitive substring search in certificate metadata.')
     cert_list.add_argument('--status', choices=('any', 'expired', 'expiring', 'valid'), default='any',
-                           help='Expiration: expired; expiring within 30 days; valid for more than 30 days.')
+                           help='Expiration: expired; expiring within --expiry-days; valid for more than --expiry-days.')
+    cert_list.add_argument('--expiry-days', type=int, default=DEFAULT_EXPIRY_DAYS,
+                           help='Positive expiration threshold for expiring/valid (default: 30 days).')
     cert_list.add_argument('--revocation', choices=('any', 'revoked', 'not_revoked'), default='any')
     cert_list.add_argument('--group-by-cn', action='store_true',
                            help='Keep latest expiration per CN before filtering; prefer non-revoked certificates.')
@@ -654,10 +656,12 @@ class AdcsTool:
 
     def list_certificates(self, ca_id: str, *, status='any', revocation='any',
                           search='', order_by='not_before ASC', limit=None,
-                          group_by_cn=False) -> CertificateListResult:
+                          group_by_cn=False, expiry_days=DEFAULT_EXPIRY_DAYS) -> CertificateListResult:
         if limit is None:
             limit = _default_limit()
         self._filters(status, revocation, limit, order_by)
+        if not isinstance(expiry_days, int) or isinstance(expiry_days, bool) or expiry_days < 1:
+            raise ValueError('--expiry-days must be a positive integer')
         ca = _ca(self._conf(read_only=True), ca_id)
         cert_dir, _ = _resolve_storage_paths_from_ca(ca)
         records, total = list_certificate_rows(
@@ -666,6 +670,7 @@ class AdcsTool:
             revocation='' if revocation == 'any' else revocation,
             revoked_serials=_ca_revocations(ca), order_by=order_by,
             limit=limit, synchronize=True, group_by_cn=group_by_cn,
+            expiry_days=expiry_days,
             cache_progress=self._cache_progress, cache_status=self._cache_status,
         )
         entries = [{
@@ -978,7 +983,7 @@ def run(args: argparse.Namespace, *, progress: CliProgress | None = None) -> Any
     if cmd == 'certificate-list':
         return adcs.list_certificates(args.ca, status=args.status, revocation=args.revocation,
                                       search=args.search, order_by=args.order_by, limit=args.limit,
-                                      group_by_cn=args.group_by_cn)
+                                      group_by_cn=args.group_by_cn, expiry_days=args.expiry_days)
     if cmd == 'certificate-show':
         return adcs.show_certificate(args.ca, args.serial)
     if cmd == 'certificate-issue':

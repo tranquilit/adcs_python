@@ -92,12 +92,13 @@ from adcs_config import load_yaml_conf
 from utils_crt import revoked_serials_set, load_certificate_file, parse_certificate_details
 
 from adcs_cert_store import (
-    TABLE_HEADER_SORT_KEYS, MAX_ROWS_DEFAULT, CertRow,
+    TABLE_HEADER_SORT_KEYS, MAX_ROWS_DEFAULT, DEFAULT_EXPIRY_DAYS, CertRow,
     _cert_row_serial_int, _resolve_storage_paths_from_ca,
     _sync_certificate_cache, list_certificate_rows,
     _sort_certificate_rows_in_memory,
     _cached_certificate_details,
     scan_certificate_rows_without_sqlite, filter_certificate_rows_without_sqlite,
+    _expiry_cutoff,
 )
 from adcs_actions import (
     issue_certificate, change_revocation, resign_ca_crl, delete_certificate,
@@ -591,6 +592,17 @@ class ADCSApp(App):
     #filters Select {{
         margin: 0 0 1 0;
     }}
+    #expiry_days_row {{
+        display: none;
+        height: 1;
+    }}
+    #expiry_days_row Label {{
+        width: auto;
+        margin: 0 1 0 0;
+    }}
+    #expiry_days_row Input {{
+        margin: 0;
+    }}
 
     DataTable {{
         background: {TERMINAL_DEFAULT};
@@ -703,6 +715,7 @@ class ADCSApp(App):
     filter_status: reactive[str] = reactive("")
     filter_revocation: reactive[str] = reactive("")
     group_by_cn: reactive[bool] = reactive(False)
+    expiry_days: reactive[int] = reactive(DEFAULT_EXPIRY_DAYS)
 
     # Maximum number of rows materialized in the DataTable. 0 means unlimited.
     # The value can be changed at runtime from the filters pane.
@@ -733,15 +746,13 @@ class ADCSApp(App):
                     yield Label("Search, Status & Limit", id="lbl_filters")
                     yield Input(placeholder="Search… (/)", id="inp_q")
                     yield _mc_select(
-                        options=[
-                            ("(Status: any)", ""),
-                            ("Expiring ≤ 30d", "expiring"),
-                            ("Valid > 30d", "valid"),
-                            ("Expired", "expired"),
-                        ],
+                        options=self._status_filter_options(),
                         id="sel_status",
                         value="",
                     )
+                    with Horizontal(id="expiry_days_row"):
+                        yield Label("Expiry days:")
+                        yield Input(value=str(self.expiry_days), id="inp_expiry_days")
                     yield _mc_select(
                         options=[
                             ("(Revocation: any)", ""),
@@ -984,6 +995,29 @@ class ADCSApp(App):
         return [r] if r else []
 
     # ---------- Responsive helpers ----------
+    def _status_filter_options(self) -> List[tuple[str, str]]:
+        return [
+            ("(Status: any)", ""),
+            (f"Expiring ≤ {self.expiry_days}d", "expiring"),
+            (f"Valid > {self.expiry_days}d", "valid"),
+            ("Expired", "expired"),
+        ]
+
+    def _update_expiry_days_visibility(self) -> None:
+        self.query_one("#expiry_days_row").display = (
+            "block" if not self.compact_mode and self.filter_status == "expiring" else "none"
+        )
+
+    def _view_status_prefix(self) -> str:
+        prefix = "Compact mode — " if self.compact_mode else ""
+        if self.group_by_cn:
+            prefix += "CN grouped — "
+        if self.compact_mode and self.filter_status in ("expiring", "valid"):
+            label = next(label for label, value in self._status_filter_options()
+                         if value == self.filter_status)
+            prefix += f"{label} — "
+        return prefix
+
     def _apply_layout_mode(self) -> None:
         main = self.query_one("#main")
         left = self.query_one("#left")
@@ -1050,6 +1084,7 @@ class ADCSApp(App):
             lbl_ca.display = "none" if self.compact_mode else "block"
             lbl_filters.display = "none" if self.compact_mode else "block"
             sel_status.display = "none" if self.compact_mode else "block"
+            self._update_expiry_days_visibility()
             sel_revocation.display = "none" if self.compact_mode else "block"
             self.query_one("#group_by_cn", Checkbox).display = (
                 "none" if self.compact_mode else "block"
@@ -1078,9 +1113,7 @@ class ADCSApp(App):
         self.ensure_table_columns()
         self.refresh_table()
         ca_name = (self.current_ca.get('display_name') if self.current_ca else '-')
-        prefix = "Compact mode — " if self.compact_mode else ""
-        if self.group_by_cn:
-            prefix += "CN grouped — "
+        prefix = self._view_status_prefix()
         if not self._certificate_load_in_progress:
             self.query_one(Status).set_text(f"{prefix}{ca_name}")
 
@@ -1551,7 +1584,7 @@ class ADCSApp(App):
         cache_key = (
             certs_dir, self.filter_q.lower().strip(), self.filter_status,
             self.filter_revocation, self._sort_column, self._sort_descending,
-            query_limit, self._cache_available, self.group_by_cn,
+            query_limit, self._cache_available, self.group_by_cn, self.expiry_days,
         )
         if self._filtered_rows_cache_key == cache_key:
             return self._filtered_rows_cache
@@ -1562,6 +1595,7 @@ class ADCSApp(App):
                 sort_column=self._sort_column, descending=self._sort_descending,
                 limit=query_limit,
                 group_by_cn=self.group_by_cn,
+                expiry_days=self.expiry_days,
             )
             if self._cache_available:
                 rows, total = list_certificate_rows(certs_dir, **kwargs)
@@ -1824,9 +1858,7 @@ class ADCSApp(App):
                 detail.update("")
 
         ca_name = (self.current_ca.get('display_name') if self.current_ca else '-')
-        prefix = "Compact mode — " if self.compact_mode else ""
-        if self.group_by_cn:
-            prefix += "CN grouped — "
+        prefix = self._view_status_prefix()
         limit_note = ""
         if total > len(rows):
             limit_note = f" (limited to {len(rows)}/{total})"
@@ -1853,6 +1885,7 @@ class ADCSApp(App):
         / : Quick search
         Click a column header : Sort ascending / descending
         Revocation filter : any / revoked / not revoked
+        Expiry days : select Expiring, enter a positive number, then press Enter
         Ctrl+G : Toggle latest expiration per CN (also in compact mode)
         Max rows : enter a limit in the left pane (0 = all), then press Enter
 
@@ -2194,8 +2227,17 @@ class ADCSApp(App):
             except Exception:
                 pass
         elif event.select.id == "sel_status":
+            # set_options() may enqueue a transient Changed message while
+            # updating the labels. Ignore it if the selection has moved on.
+            if event.value != event.select.value:
+                return
+            new_status = event.value if isinstance(event.value, str) else ""
+            if new_status == self.filter_status:
+                self._update_expiry_days_visibility()
+                return
             cursor_fn = self._remember_cursor_filename()
-            self.filter_status = event.value or ""
+            self.filter_status = new_status
+            self._update_expiry_days_visibility()
             self._request_reselect(cursor_fn)
             self.refresh_table()
         elif event.select.id == "sel_revocation":
@@ -2208,6 +2250,29 @@ class ADCSApp(App):
         if event.input.id == "inp_q":
             cursor_fn = self._remember_cursor_filename()
             self.filter_q = event.value or ""
+            self._request_reselect(cursor_fn)
+            self.refresh_table()
+        elif event.input.id == "inp_expiry_days":
+            if self.filter_status != "expiring":
+                return
+            try:
+                value = int((event.value or "").strip())
+                _expiry_cutoff(datetime.now(timezone.utc), value)
+            except ValueError:
+                self.notify("Expiry days must be a positive, valid integer.", severity="warning", timeout=5)
+                event.input.value = str(self.expiry_days)
+                return
+            event.input.value = str(value)
+            if value == self.expiry_days:
+                return
+            cursor_fn = self._remember_cursor_filename()
+            self.expiry_days = value
+            selector = self.query_one("#sel_status", Select)
+            selector.set_options(self._status_filter_options())
+            selector.value = self.filter_status
+            self.selected_filenames.clear()
+            self._range_anchor_filename = None
+            self._invalidate_filtered_rows_cache()
             self._request_reselect(cursor_fn)
             self.refresh_table()
         elif event.input.id == "inp_max_rows":

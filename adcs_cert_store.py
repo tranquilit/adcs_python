@@ -19,6 +19,7 @@ from utils_crt import load_certificate_file, parse_certificate_details, scan_cer
 
 CERT_EXTS = {".crt", ".pem", ".cer"}
 MAX_ROWS_DEFAULT = 1000  # Same initial display limit in GUI and CLI.
+DEFAULT_EXPIRY_DAYS = 30  # Default expiring/valid threshold (integer days).
 
 # Per-CA immutable certificate cache. Certificate files are treated as frozen:
 # an existing cache key is never re-read from disk. Increment PARSER_VERSION
@@ -185,6 +186,16 @@ def _ensure_utc_datetime(value: Any) -> datetime:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def _expiry_cutoff(now: datetime, expiry_days: int) -> datetime:
+    """Upper bound for the inclusive integer days_to_expiry bucket."""
+    if not isinstance(expiry_days, int) or isinstance(expiry_days, bool) or expiry_days < 1:
+        raise ValueError("expiry_days must be a positive integer")
+    try:
+        return now + timedelta(days=expiry_days + 1)
+    except OverflowError as exc:
+        raise ValueError("expiry_days is too large") from exc
 
 
 def _certificate_details_to_json(details: Dict[str, Any]) -> str:
@@ -570,6 +581,7 @@ def _query_certificate_cache(
     order_by: Optional[str] = None,
     eligible_for: str = "",
     group_by_cn: bool = False,
+    expiry_days: int = DEFAULT_EXPIRY_DAYS,
 ) -> tuple[List[Dict[str, Any]], int]:
     """Query lightweight certificate rows directly from SQLite.
 
@@ -599,16 +611,16 @@ def _query_certificate_cache(
     # Preserve the existing UI buckets based on integer days_to_expiry.
     now = datetime.now(timezone.utc)
     cutoff_1d = (now + timedelta(days=1)).isoformat()
-    cutoff_31d = (now + timedelta(days=31)).isoformat()
+    cutoff_expiry = _expiry_cutoff(now, expiry_days).isoformat()
     if status == "expired":
         where.append("not_after < ?")
         params.append(cutoff_1d)
     elif status == "expiring":
         where.append("not_after >= ? AND not_after < ?")
-        params.extend((cutoff_1d, cutoff_31d))
+        params.extend((cutoff_1d, cutoff_expiry))
     elif status == "valid":
         where.append("not_after >= ?")
-        params.append(cutoff_31d)
+        params.append(cutoff_expiry)
 
     # Revocation remains CRL-only. Use a temporary indexed SQLite table, not
     # one SQL bind parameter per revoked serial: a large CRL can exceed SQLite's
@@ -716,6 +728,7 @@ def list_certificate_rows(
     cache_progress: Optional[Callable[[int, int, int], None]] = None,
     cache_status: Optional[Callable[[str], None]] = None,
     group_by_cn: bool = False,
+    expiry_days: int = DEFAULT_EXPIRY_DAYS,
 ) -> tuple[List[CertRow], int]:
     """Shared filter/search/sort/limit implementation for CLI and Textual UI.
 
@@ -734,6 +747,7 @@ def list_certificate_rows(
         raise ValueError("limit must be >= 0 (0 = unlimited)")
     if eligible_for not in ("", "revoke", "unrevoke", "delete"):
         raise ValueError(f"Unsupported bulk operation: {eligible_for}")
+    _expiry_cutoff(datetime.now(timezone.utc), expiry_days)
     if synchronize:
         _sync_certificate_cache(cert_dir, progress=cache_progress, status=cache_status)
     if cache_status is not None:
@@ -743,7 +757,7 @@ def list_certificate_rows(
         revoked_serials=revoked_serials, sort_column=sort_column,
         descending=descending,
         order_by=order_by, limit=limit, eligible_for=eligible_for,
-        group_by_cn=group_by_cn,
+        group_by_cn=group_by_cn, expiry_days=expiry_days,
     )
     crl_serials = revoked_serials or set()
     rows = []
@@ -860,6 +874,7 @@ def filter_certificate_rows_without_sqlite(
     sort_column: str = "not_before", descending: bool = False,
     order_by: Optional[str] = None, limit: int = 0,
     group_by_cn: bool = False,
+    expiry_days: int = DEFAULT_EXPIRY_DAYS,
 ) -> tuple[List[CertRow], int]:
     """Fallback equivalent of the shared SQLite listing, for UI-only outages.
 
@@ -877,7 +892,7 @@ def filter_certificate_rows_without_sqlite(
 
     now = datetime.now(timezone.utc)
     cutoff_1d = now + timedelta(days=1)
-    cutoff_31d = now + timedelta(days=31)
+    cutoff_expiry = _expiry_cutoff(now, expiry_days)
     q = (query or "").strip().lower()
     crl_serials = revoked_serials or set()
     if group_by_cn:
@@ -910,9 +925,9 @@ def filter_certificate_rows_without_sqlite(
             continue
         if status == "expired" and item.not_after >= cutoff_1d:
             continue
-        if status == "expiring" and not (cutoff_1d <= item.not_after < cutoff_31d):
+        if status == "expiring" and not (cutoff_1d <= item.not_after < cutoff_expiry):
             continue
-        if status == "valid" and item.not_after < cutoff_31d:
+        if status == "valid" and item.not_after < cutoff_expiry:
             continue
         if revocation == "revoked" and not item.revoked:
             continue
