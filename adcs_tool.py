@@ -137,6 +137,8 @@ def build_parser(parser_class=FriendlyArgumentParser) -> argparse.ArgumentParser
     cert_list.add_argument('--status', choices=('any', 'expired', 'expiring', 'valid'), default='any',
                            help='Expiration: expired; expiring within 30 days; valid for more than 30 days.')
     cert_list.add_argument('--revocation', choices=('any', 'revoked', 'not_revoked'), default='any')
+    cert_list.add_argument('--group-by-cn', action='store_true',
+                           help='Keep latest expiration per CN before filtering; prefer non-revoked certificates.')
     cert_list.add_argument('--limit', type=int, default=_default_limit(),
                            help='Maximum rows (default 1000 or ADCS_MAX_ROWS, 0 = unlimited).')
     cert_list.add_argument('--order-by', metavar='FIELD [ASC|DESC][, ...]',
@@ -651,7 +653,8 @@ class AdcsTool:
         return {'ca_id': ca_id, 'config_path': self.config_path, **paths}
 
     def list_certificates(self, ca_id: str, *, status='any', revocation='any',
-                          search='', order_by='not_before ASC', limit=None) -> CertificateListResult:
+                          search='', order_by='not_before ASC', limit=None,
+                          group_by_cn=False) -> CertificateListResult:
         if limit is None:
             limit = _default_limit()
         self._filters(status, revocation, limit, order_by)
@@ -662,7 +665,7 @@ class AdcsTool:
             status='' if status == 'any' else status,
             revocation='' if revocation == 'any' else revocation,
             revoked_serials=_ca_revocations(ca), order_by=order_by,
-            limit=limit, synchronize=True,
+            limit=limit, synchronize=True, group_by_cn=group_by_cn,
             cache_progress=self._cache_progress, cache_status=self._cache_status,
         )
         entries = [{
@@ -974,7 +977,8 @@ def run(args: argparse.Namespace, *, progress: CliProgress | None = None) -> Any
         return adcs.show_config()
     if cmd == 'certificate-list':
         return adcs.list_certificates(args.ca, status=args.status, revocation=args.revocation,
-                                      search=args.search, order_by=args.order_by, limit=args.limit)
+                                      search=args.search, order_by=args.order_by, limit=args.limit,
+                                      group_by_cn=args.group_by_cn)
     if cmd == 'certificate-show':
         return adcs.show_certificate(args.ca, args.serial)
     if cmd == 'certificate-issue':
