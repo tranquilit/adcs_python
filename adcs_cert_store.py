@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Set
+from cryptography.x509.oid import NameOID
 from utils_crt import load_certificate_file, parse_certificate_details, scan_cert_paths
 
 CERT_EXTS = {".crt", ".pem", ".cer"}
@@ -27,7 +28,7 @@ MAX_ROWS_DEFAULT = 1000  # Same initial display limit in GUI and CLI.
 # The filename is the SHA-256 hash of the canonical certificate-directory path.
 CERT_CACHE_APP_DIR = "adcs-tui"
 CERT_CACHE_SUBDIR = "cert-cache"
-CERT_CACHE_SCHEMA_VERSION = 2
+CERT_CACHE_SCHEMA_VERSION = 3
 CERT_CACHE_PARSER_VERSION = 1
 
 # Sort keys accepted by the SQLite certificate query. Values are SQL fragments
@@ -117,6 +118,7 @@ class CertRow:
     cache_key: str = ""
     revoked: bool = False  # CRL status
     is_ca: bool = False
+    common_name: Optional[str] = None  # Normalized CN, for optional GUI grouping.
 
 
 def _build_certificate_search_text(details: Dict[str, Any], filename: str) -> str:
@@ -289,6 +291,7 @@ def _open_certificate_cache(cert_dir: str) -> sqlite3.Connection:
             filename TEXT NOT NULL,
             serial_hex TEXT,
             subject TEXT,
+            common_name TEXT,
             not_before TEXT,
             not_after TEXT,
             sig_algo TEXT,
@@ -324,6 +327,7 @@ def _open_certificate_cache(cert_dir: str) -> sqlite3.Connection:
         "CREATE INDEX IF NOT EXISTS idx_cert_not_before ON certificates(not_before)",
         "CREATE INDEX IF NOT EXISTS idx_cert_not_after ON certificates(not_after)",
         "CREATE INDEX IF NOT EXISTS idx_cert_subject ON certificates(subject COLLATE NOCASE)",
+        "CREATE INDEX IF NOT EXISTS idx_cert_cn ON certificates(common_name, is_ca, not_after)",
         "CREATE INDEX IF NOT EXISTS idx_cert_filename ON certificates(filename COLLATE NOCASE)",
         "CREATE INDEX IF NOT EXISTS idx_cert_signature ON certificates(sig_algo COLLATE NOCASE)",
         "CREATE INDEX IF NOT EXISTS idx_cert_public_key ON certificates(pubkey_type COLLATE NOCASE, pubkey_bits)",
@@ -346,12 +350,15 @@ def _cache_record_from_certificate(cert_dir: str, path: str) -> Dict[str, Any]:
     not_after = _ensure_utc_datetime(details.get("not_valid_after"))
     sig = details.get("signature") or {}
     public_key = details.get("public_key") or {}
+    cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    cn = cn_attrs[0].value if len(cn_attrs) == 1 else None
 
     return {
         "relative_path": os.path.relpath(path, cert_dir),
         "filename": filename,
         "serial_hex": str(details.get("serial_hex") or format(cert.serial_number, "x")),
         "subject": str(details.get("subject") or ""),
+        "common_name": cn.casefold() if isinstance(cn, str) and cn.strip() else None,
         "not_before": not_before.isoformat(),
         "not_after": not_after.isoformat(),
         "sig_algo": str(sig.get("hash") or sig.get("display") or "unknown"),
@@ -372,6 +379,7 @@ def _cache_error_record(cert_dir: str, path: str, exc: Exception) -> Dict[str, A
         "filename": filename,
         "serial_hex": "(error)",
         "subject": "Error: %s" % exc,
+        "common_name": None,
         "not_before": "",
         "not_after": "",
         "sig_algo": "-",
@@ -461,14 +469,14 @@ def _sync_certificate_cache(
             conn.execute(
                 """
                 INSERT INTO certificates (
-                    relative_path, filename, serial_hex, subject,
+                    relative_path, filename, serial_hex, subject, common_name,
                     not_before, not_after, sig_algo, pubkey_type, pubkey_bits,
                     sha256, is_ca, search_text, details_json, parse_error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["relative_path"], record["filename"],
-                    record["serial_hex"], record["subject"],
+                    record["serial_hex"], record["subject"], record["common_name"],
                     record["not_before"], record["not_after"],
                     record["sig_algo"], record["pubkey_type"],
                     record["pubkey_bits"], record["sha256"],
@@ -561,6 +569,7 @@ def _query_certificate_cache(
     limit: int = 0,
     order_by: Optional[str] = None,
     eligible_for: str = "",
+    group_by_cn: bool = False,
 ) -> tuple[List[Dict[str, Any]], int]:
     """Query lightweight certificate rows directly from SQLite.
 
@@ -605,7 +614,7 @@ def _query_certificate_cache(
     # one SQL bind parameter per revoked serial: a large CRL can exceed SQLite's
     # variable limit, especially for bulk filters combined with ORDER BY.
     terms = parse_order_by(order_by, sort_column=sort_column, descending=descending)
-    needs_crl_lookup = bool(revocation or eligible_for or any(
+    needs_crl_lookup = bool(group_by_cn or revocation or eligible_for or any(
         column == "revoked" for column, _ in terms
     ))
     crl_serials = sorted({
@@ -634,12 +643,33 @@ def _query_certificate_cache(
         else:
             raise ValueError(f"Unsupported bulk operation: {eligible_for}")
 
+    # Rank the entire CA inventory before search, expiration, sorting and LIMIT.
+    # Respect explicit revocation filters; otherwise prefer non-revoked rows.
+    prefix_sql = ""
+    if group_by_cn:
+        candidate_where = (
+            f" WHERE {revoked_sql}" if revocation == "revoked" else
+            f" WHERE NOT ({revoked_sql})" if revocation == "not_revoked" else ""
+        )
+        prefix_sql = f"""
+            WITH ranked AS (
+                SELECT relative_path, ROW_NUMBER() OVER (
+                    PARTITION BY common_name, is_ca,
+                        CASE WHEN common_name IS NULL THEN relative_path END
+                    ORDER BY CASE WHEN {revoked_sql} THEN 1 ELSE 0 END,
+                        not_after DESC, not_before DESC, relative_path ASC
+                ) AS cn_rank
+                FROM certificates{candidate_where}
+            )
+        """
+        where.append("relative_path IN (SELECT relative_path FROM ranked WHERE cn_rank = 1)")
+
     where_sql = ""
     if where:
         where_sql = " WHERE " + " AND ".join(where)
 
-    select_sql = """
-        SELECT relative_path, filename, serial_hex, subject,
+    select_sql = prefix_sql + """
+        SELECT relative_path, filename, serial_hex, subject, common_name,
                not_before, not_after, sig_algo, pubkey_type, pubkey_bits,
                sha256, is_ca, parse_error
           FROM certificates
@@ -653,7 +683,7 @@ def _query_certificate_cache(
         select_sql += " LIMIT ?"
         select_params.append(int(limit))
 
-    count_sql = "SELECT COUNT(*) FROM certificates" + where_sql
+    count_sql = prefix_sql + "SELECT COUNT(*) FROM certificates" + where_sql
 
     conn = sqlite3.connect(_certificate_cache_path(cert_dir), timeout=5.0)
     conn.row_factory = sqlite3.Row
@@ -685,6 +715,7 @@ def list_certificate_rows(
     synchronize: bool = False, eligible_for: str = "",
     cache_progress: Optional[Callable[[int, int, int], None]] = None,
     cache_status: Optional[Callable[[str], None]] = None,
+    group_by_cn: bool = False,
 ) -> tuple[List[CertRow], int]:
     """Shared filter/search/sort/limit implementation for CLI and Textual UI.
 
@@ -712,6 +743,7 @@ def list_certificate_rows(
         revoked_serials=revoked_serials, sort_column=sort_column,
         descending=descending,
         order_by=order_by, limit=limit, eligible_for=eligible_for,
+        group_by_cn=group_by_cn,
     )
     crl_serials = revoked_serials or set()
     rows = []
@@ -827,6 +859,7 @@ def filter_certificate_rows_without_sqlite(
     revocation: str = "", revoked_serials: Optional[Set[int]] = None,
     sort_column: str = "not_before", descending: bool = False,
     order_by: Optional[str] = None, limit: int = 0,
+    group_by_cn: bool = False,
 ) -> tuple[List[CertRow], int]:
     """Fallback equivalent of the shared SQLite listing, for UI-only outages.
 
@@ -847,6 +880,27 @@ def filter_certificate_rows_without_sqlite(
     cutoff_31d = now + timedelta(days=31)
     q = (query or "").strip().lower()
     crl_serials = revoked_serials or set()
+    if group_by_cn:
+        # Match the SQLite ranking, keeping ambiguous or missing CNs separate.
+        winners = {}
+        ungrouped = []
+        for item in source:
+            item.revoked = _cert_row_serial_int(item) in crl_serials
+            if revocation == "revoked" and not item.revoked:
+                continue
+            if revocation == "not_revoked" and item.revoked:
+                continue
+            if not item.common_name:
+                ungrouped.append(item)
+                continue
+            key = (item.common_name, item.is_ca)
+            rank = (not item.revoked, item.not_after, item.not_before)
+            previous = winners.get(key)
+            if previous is None or rank > previous[0] or (
+                rank == previous[0] and item.cache_key < previous[1].cache_key
+            ):
+                winners[key] = (rank, item)
+        source = ungrouped + [item for _, item in winners.values()]
     rows = []
     for item in source:
         # Keep this mutable CRL status fresh even after an in-place UI action.
@@ -934,6 +988,7 @@ def _row_from_cache_record(record: Dict[str, Any]) -> CertRow:
         cache_key=str(record.get("relative_path") or ""),
         revoked=False,
         is_ca=bool(record.get("is_ca")),
+        common_name=record.get("common_name"),
     )
 
 

@@ -43,7 +43,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, Horizontal, Container
 from textual.widgets import (
-    Header, Footer, Static, DataTable, Input, Select, Button, Label
+    Header, Footer, Static, DataTable, Input, Select, Button, Label, Checkbox
 )
 from textual.reactive import reactive
 from textual import events  # to intercept keys
@@ -498,6 +498,14 @@ class ADCSApp(App):
         padding: 0 1;
         margin: 0;
     }}
+    #group_by_cn {{
+        height: 1;
+        width: 1fr;
+        border: none;
+        padding: 0 1;
+        background: {TERMINAL_DEFAULT};
+        color: {TERMINAL_DEFAULT};
+    }}
     #left Select {{
         width: 1fr;
         min-width: 0;
@@ -656,6 +664,7 @@ class ADCSApp(App):
         Binding("space", "toggle_select", "Select"),
         Binding("escape", "clear_selection", "Clear sel"),
         Binding("ctrl+a", "select_all_filtered", "Select all"),
+        Binding("ctrl+g", "toggle_cn_grouping", "Group CN", show=False),
 
         # --- Range selection (Shift + arrows/home/end) ---
         Binding("shift+up", "range_up", "Range up", show=False),
@@ -693,6 +702,7 @@ class ADCSApp(App):
     filter_q: reactive[str] = reactive("")
     filter_status: reactive[str] = reactive("")
     filter_revocation: reactive[str] = reactive("")
+    group_by_cn: reactive[bool] = reactive(False)
 
     # Maximum number of rows materialized in the DataTable. 0 means unlimited.
     # The value can be changed at runtime from the filters pane.
@@ -741,6 +751,7 @@ class ADCSApp(App):
                         id="sel_revocation",
                         value="",
                     )
+                    yield Checkbox("Latest expiration per CN", id="group_by_cn")
                     yield Label("Max rows (0 = all)", id="lbl_max_rows")
                     yield Input(
                         value=str(MAX_ROWS_DEFAULT),
@@ -1040,6 +1051,9 @@ class ADCSApp(App):
             lbl_filters.display = "none" if self.compact_mode else "block"
             sel_status.display = "none" if self.compact_mode else "block"
             sel_revocation.display = "none" if self.compact_mode else "block"
+            self.query_one("#group_by_cn", Checkbox).display = (
+                "none" if self.compact_mode else "block"
+            )
             # Max rows visibility depends on whether the current result set is
             # actually truncated. refresh_table() updates these two widgets once
             # it knows the matching row count. Keep them hidden in compact mode.
@@ -1065,6 +1079,8 @@ class ADCSApp(App):
         self.refresh_table()
         ca_name = (self.current_ca.get('display_name') if self.current_ca else '-')
         prefix = "Compact mode — " if self.compact_mode else ""
+        if self.group_by_cn:
+            prefix += "CN grouped — "
         if not self._certificate_load_in_progress:
             self.query_one(Status).set_text(f"{prefix}{ca_name}")
 
@@ -1271,6 +1287,16 @@ class ADCSApp(App):
         revoked_before = {row.filename: row.revoked for row in self._visible_rows}
 
         self.revoked_serials = set(revoked_serials)
+
+        if self.group_by_cn:
+            # A CRL change can select a different representative for a CN.
+            # Requery the inventory, without rescanning certificate files.
+            self.selected_filenames.clear()
+            self._range_anchor_filename = None
+            self._invalidate_filtered_rows_cache()
+            self._request_reselect(cursor_filename, viewport=viewport_before)
+            self.refresh_table()
+            return
 
         # Update every certificate row that is already materialized in memory.
         # Do not rescan files and do not requery SQLite just to refresh CRL state.
@@ -1525,7 +1551,7 @@ class ADCSApp(App):
         cache_key = (
             certs_dir, self.filter_q.lower().strip(), self.filter_status,
             self.filter_revocation, self._sort_column, self._sort_descending,
-            query_limit, self._cache_available,
+            query_limit, self._cache_available, self.group_by_cn,
         )
         if self._filtered_rows_cache_key == cache_key:
             return self._filtered_rows_cache
@@ -1535,6 +1561,7 @@ class ADCSApp(App):
                 revocation=self.filter_revocation, revoked_serials=self.revoked_serials,
                 sort_column=self._sort_column, descending=self._sort_descending,
                 limit=query_limit,
+                group_by_cn=self.group_by_cn,
             )
             if self._cache_available:
                 rows, total = list_certificate_rows(certs_dir, **kwargs)
@@ -1789,8 +1816,17 @@ class ADCSApp(App):
 
             self._show_detail_current_row()
 
+        else:
+            detail = self.query_one("#detail")
+            if hasattr(detail, "clear"):
+                detail.clear()
+            else:
+                detail.update("")
+
         ca_name = (self.current_ca.get('display_name') if self.current_ca else '-')
         prefix = "Compact mode — " if self.compact_mode else ""
+        if self.group_by_cn:
+            prefix += "CN grouped — "
         limit_note = ""
         if total > len(rows):
             limit_note = f" (limited to {len(rows)}/{total})"
@@ -1800,7 +1836,7 @@ class ADCSApp(App):
         if not self._certificate_load_in_progress:
             if self._certificate_cache_error and not self._certificate_load_in_progress:
                 self.query_one(Status).set_text(
-                    f"Direct scan (SQLite unavailable) — "
+                    f"{prefix}Direct scan (SQLite unavailable) — "
                     f"{len(rows)}/{total} certificates{sel_note} — CA: {ca_name}{sort_note}{limit_note}"
                 )
             else:
@@ -1817,6 +1853,7 @@ class ADCSApp(App):
         / : Quick search
         Click a column header : Sort ascending / descending
         Revocation filter : any / revoked / not revoked
+        Ctrl+G : Toggle latest expiration per CN (also in compact mode)
         Max rows : enter a limit in the left pane (0 = all), then press Enter
 
         Space : Toggle selection [ ]/[X] on current row
@@ -2134,6 +2171,22 @@ class ADCSApp(App):
         self.set_focus_previous()
 
     # ---------- UI Events ----------
+    def action_toggle_cn_grouping(self) -> None:
+        checkbox = self.query_one("#group_by_cn", Checkbox)
+        checkbox.value = not checkbox.value
+
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        if event.checkbox.id != "group_by_cn" or self.group_by_cn == event.value:
+            return
+        cursor_fn = self._remember_cursor_filename()
+        self.group_by_cn = event.value
+        # Do not keep selections for certificates hidden by the new view.
+        self.selected_filenames.clear()
+        self._range_anchor_filename = None
+        self._invalidate_filtered_rows_cache()
+        self._request_reselect(cursor_fn)
+        self.refresh_table()
+
     def on_select_changed(self, event: Select.Changed) -> None:
         if event.select.id == "sel_ca" and event.value:
             try:
